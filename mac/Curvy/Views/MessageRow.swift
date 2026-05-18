@@ -64,6 +64,10 @@ struct MessageRow: View {
     /// scroll-induced body re-eval. Without this, every parent body
     /// refresh re-allocates an NSImage from disk per visible row.
     @State private var cachedImage: NSImage?
+    /// Hover state local to the image bubble. Drives a subtle
+    /// zoom-in on the image content plus a corner "expand" affordance
+    /// fading in, signalling that a single click opens QuickLook.
+    @State private var isImageHovered: Bool = false
     /// Three-axis entrance state for the jumbo-emoji pop. Defaults are
     /// the at-rest values, so scroll-recycled rows render correctly
     /// without ever running the animation. `triggerJumboPopIfFresh()`
@@ -523,6 +527,13 @@ struct MessageRow: View {
         isMine ? .bottomTrailing : .bottomLeading
     }
 
+    /// Where the hover "expand" hint anchors inside an image bubble.
+    /// Opposite corner from the reaction stack so the two affordances
+    /// never collide on a bubble that has both.
+    private var expandHintAlignment: Alignment {
+        isMine ? .topLeading : .topTrailing
+    }
+
 /// Image-rendering branch. The image is the bubble: same asymmetric
     /// corner radius as text bubbles (clipShape), no fill behind it
     /// (the image fills the slot). Caption rides under the image as a
@@ -548,14 +559,19 @@ struct MessageRow: View {
 
                 ZStack {
                     if let nsImage = cachedImage {
-                        if message.imageMime == "image/gif" {
-                            AnimatedGIFView(image: nsImage)
-                                .scaledToFill()
-                        } else {
-                            Image(nsImage: nsImage)
-                                .resizable()
-                                .scaledToFill()
+                        Group {
+                            if message.imageMime == "image/gif" {
+                                AnimatedGIFView(image: nsImage)
+                                    .scaledToFill()
+                            } else {
+                                Image(nsImage: nsImage)
+                                    .resizable()
+                                    .scaledToFill()
+                            }
                         }
+                        .scaleEffect(isImageHovered && !reduceMotion ? 1.035 : 1.0, anchor: .center)
+                        .animation(reduceMotion ? .linear(duration: 0) : .easeOut(duration: 0.14),
+                                   value: isImageHovered)
                     } else {
                         Rectangle()
                             .fill(.fill.quaternary)
@@ -567,6 +583,25 @@ struct MessageRow: View {
                 }
                 .frame(width: imageDisplaySize.width, height: imageDisplaySize.height)
                 .background(.fill.quaternary)
+                .overlay(alignment: expandHintAlignment) {
+                    if cachedImage != nil {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.55), in: .capsule)
+                            .overlay {
+                                Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+                            }
+                            .shadow(color: .black.opacity(0.35), radius: 4, x: 0, y: 1)
+                            .padding(8)
+                            .opacity(isImageHovered ? 1 : 0)
+                            .animation(reduceMotion ? .linear(duration: 0) : .easeOut(duration: 0.14),
+                                       value: isImageHovered)
+                            .allowsHitTesting(false)
+                    }
+                }
             }
             .clipShape(bubbleShape)
             // Rectangle for hit-testing: the shape path is only needed
@@ -574,7 +609,9 @@ struct MessageRow: View {
             // to compute the UnevenRoundedRectangle path on every scroll
             // hit-test, which is measurably hot at 200 bubbles.
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { openQuickLook() }
+            .pointerStyle(.link)
+            .onHover { isImageHovered = $0 }
+            .onTapGesture { openQuickLook() }
             .task(id: imageCacheToken) {
                 let url = localImageURL
                 let image = await Task.detached(priority: .userInitiated) {
