@@ -372,7 +372,7 @@ struct MessageRow: View {
             // 140pt minWidth keeps the band wide enough to fit the
             // sender label when the message is just one or two words.
             BubbleClamp(maxWidth: 400) {
-                VStack(alignment: isMine ? .trailing : .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 5) {
                     PilledBody(text: message.body,
                               mentions: mentionResolutions,
                               myName: mySender)
@@ -402,8 +402,8 @@ struct MessageRow: View {
                 .padding(.top, replyTarget != nil ? 50 : 9)
                 .padding(.bottom, 7)
                 .frame(
-                    minWidth: replyTarget != nil ? 150 : nil,
-                    alignment: isMine ? .trailing : .leading
+                    minWidth: replyTarget != nil ? 150 : 90,
+                    alignment: .leading
                 )
                 .background { bubbleBackground }
                 .overlay(alignment: .topLeading) {
