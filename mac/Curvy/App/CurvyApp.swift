@@ -122,7 +122,7 @@ struct CurvyApp: App {
         }
         .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 820, height: 760)
+        .defaultSize(width: 960, height: 960)
     }
 }
 

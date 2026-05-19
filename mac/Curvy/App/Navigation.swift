@@ -13,9 +13,8 @@ final class Navigation {
     /// to the main room — the same surface Curvy showed before DMs.
     var activeConversationID: String = ConversationID.room
 
-    /// Sidebar visibility, persisted across the session. Collapsed by
-    /// default per spec — DMs are an opt-in surface; the main room
-    /// remains the canonical view when you launch the app.
-    var sidebarVisibility: NavigationSplitViewVisibility = .detailOnly
+    /// Sidebar visibility, persisted across the session. Open by
+    /// default so the conversation roster is visible on launch.
+    var sidebarVisibility: NavigationSplitViewVisibility = .all
 }
 
