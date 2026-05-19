@@ -18,7 +18,6 @@ struct DebugSimulateInboundView: View {
     static let windowID = "debug-simulate-inbound"
 
     @Environment(MessageStore.self) private var messages
-    @Environment(\.dismissWindow) private var dismissWindow
 
     @State private var persona: Persona = DebugPersonas.all[0]
     @State private var kind: Kind = .text
@@ -104,11 +103,9 @@ struct DebugSimulateInboundView: View {
         .frame(width: 480)
         .navigationTitle("Simulate Inbound")
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") { dismissWindow(id: Self.windowID) }
-            }
             ToolbarItem(placement: .confirmationAction) {
                 Button {
+                    guard canSend, !sending else { return }
                     Task { await send() }
                 } label: {
                     if sending {
@@ -121,7 +118,8 @@ struct DebugSimulateInboundView: View {
                     }
                 }
                 .keyboardShortcut(.return)
-                .disabled(!canSend || sending)
+                .adaptiveGlassProminent()
+                .tint(Color.curvyInk)
             }
         }
         .fileImporter(
