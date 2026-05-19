@@ -503,6 +503,71 @@ final class ConversationPoller {
         modelContext.savePub("commitPendingReaction")
     }
 
+    #if DEBUG
+    // MARK: - Debug: simulate inbound
+
+    /// Seal an arbitrary payload under this conversation's envelope key
+    /// and post it to the issue. The next poll tick decrypts + ingests
+    /// it through the standard path — no identity swap, no local
+    /// short-circuit, no pending row. The point: see what an *inbound*
+    /// message looks like without changing who *we* are.
+    ///
+    /// Because the `sender` field lives inside the ciphertext (per
+    /// CLAUDE.md's identity rule), the payload's sender can be any
+    /// display name — the caller chooses which debug persona is "speaking".
+    func debugPostInbound(_ payload: MessagePayload) async throws {
+        let envelope = try crypto.seal(payload, with: envelopeKey)
+        let wire = try envelope.encodeForWire()
+        _ = try await github.postComment(invite: invite, issueNumber: issueNumber, body: wire)
+        kickPoll()
+    }
+
+    /// Encrypt + upload an image blob to `curvy-room` under a fresh
+    /// per-file AES-GCM key, return the metadata needed to build an
+    /// `ImageMessage` payload. Used by the debug simulate-inbound flow
+    /// — production `sendImage` inlines the same steps because it also
+    /// owns optimistic-row + commit bookkeeping that doesn't apply here.
+    struct DebugBlobRef: Sendable {
+        let assetPath: String
+        let assetSha: String
+        let mime: String
+        let keyB64: String
+        let nonceB64: String
+        let size: Int
+        let width: Int
+        let height: Int
+    }
+
+    func debugUploadInboundBlob(
+        prepared: ImagePipeline.Prepared
+    ) async throws -> DebugBlobRef {
+        let perFileKey = SymmetricKey(size: .bits256)
+        let perFileNonce = AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(prepared.bytes, using: perFileKey, nonce: perFileNonce)
+        let ciphertext = sealed.ciphertext + sealed.tag
+
+        let keyB64 = perFileKey.withUnsafeBytes { Data($0) }.base64EncodedString()
+        let nonceB64 = Data(perFileNonce).base64EncodedString()
+        let assetPath = "blobs/\(UUID().uuidString.lowercased()).bin"
+
+        let ref = try await github.putContent(
+            invite: invite,
+            path: assetPath,
+            bytes: ciphertext
+        )
+        return DebugBlobRef(
+            assetPath: ref.path,
+            assetSha: ref.sha,
+            mime: prepared.mime,
+            keyB64: keyB64,
+            nonceB64: nonceB64,
+            size: ciphertext.count,
+            width: prepared.width,
+            height: prepared.height
+        )
+    }
+    #endif
+
     // MARK: - Identity broadcast (main room only)
 
     /// Seal and post an `.identity` envelope. Only the main-room

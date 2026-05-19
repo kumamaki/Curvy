@@ -904,6 +904,16 @@ struct MessageRow: View {
                 Label("Quick Look", systemImage: "eye")
             }
         }
+        #if DEBUG
+        Divider()
+        Button {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(String(message.id), forType: .string)
+        } label: {
+            Label("Copy ID (\(message.id))", systemImage: "number")
+        }
+        #endif
     }
 
 }

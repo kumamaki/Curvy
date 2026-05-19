@@ -26,33 +26,11 @@ final class Preferences {
 
     @ObservationIgnored private let defaults: UserDefaults
 
-    #if DEBUG
-    /// When true, `displayName.didSet` skips UserDefaults persistence.
-    /// Set by `setDisplayNameTransient(_:)` so persona switching can
-    /// mutate the in-memory name (and fire observation downstream)
-    /// without overwriting the user's real preference on disk.
-    @ObservationIgnored private var isApplyingTransient = false
-    #endif
-
     var displayName: String {
         didSet {
-            #if DEBUG
-            if isApplyingTransient { return }
-            #endif
             defaults.set(displayName, forKey: Self.displayNameKey)
         }
     }
-
-    #if DEBUG
-    /// Debug-only: update the in-memory display name without writing
-    /// to UserDefaults. Used by Debug persona switching so a mid-
-    /// persona crash can never corrupt the user's real preference.
-    func setDisplayNameTransient(_ name: String) {
-        isApplyingTransient = true
-        displayName = name
-        isApplyingTransient = false
-    }
-    #endif
 
     /// Read cursor: high-water mark of `createdAt` for messages the user
     /// has seen. Anything strictly newer counts as unread (badge + banner).

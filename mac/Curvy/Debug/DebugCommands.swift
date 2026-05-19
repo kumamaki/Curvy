@@ -1,29 +1,28 @@
 #if DEBUG
 import SwiftUI
 
-/// The Debug-only top-level menu. Persona switching is the first
-/// resident; future helpers (Force Repoll, Dump Roster, etc.) land
-/// here too.
+/// Debug-only top-level menu. Single resident: a "Simulate Inbound
+/// Message…" affordance that opens a dedicated window for posting
+/// arbitrary plaintext to Issue #2 *as* one of the debug peers —
+/// without touching our own identity. The opened window is declared
+/// as a `Window` scene in `CurvyApp` so it stays open across menu
+/// re-opens (rapid iteration during render-side debugging).
 struct DebugCommands: Commands {
-    let session: SessionStore
-    let preferences: Preferences
-
     var body: some Commands {
         CommandMenu("Debug") {
-            Menu("Persona") {
-                Button("Real Identity") {
-                    session.adopt(persona: nil, preferences: preferences)
-                }
-                .disabled(session.activePersona == nil)
-                Divider()
-                ForEach(DebugPersonas.all) { persona in
-                    Button(persona.displayName) {
-                        session.adopt(persona: persona, preferences: preferences)
-                    }
-                    .disabled(session.activePersona == persona)
-                }
-            }
+            DebugMenuContent()
         }
+    }
+}
+
+private struct DebugMenuContent: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Simulate Inbound Message…") {
+            openWindow(id: DebugSimulateInboundView.windowID)
+        }
+        .keyboardShortcut("i", modifiers: [.command, .option])
     }
 }
 #endif

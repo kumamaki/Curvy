@@ -117,12 +117,22 @@ struct CurvyApp: App {
                 .disabled(session.currentInvite == nil)
             }
             #if DEBUG
-            DebugCommands(session: session, preferences: preferences)
+            DebugCommands()
             #endif
         }
         .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 960, height: 960)
+
+        #if DEBUG
+        Window("Simulate Inbound", id: DebugSimulateInboundView.windowID) {
+            DebugSimulateInboundView()
+                .environment(messages)
+                .modelContainer(modelContainer)
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+        #endif
     }
 }
 
