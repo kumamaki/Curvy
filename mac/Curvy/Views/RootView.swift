@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Top-level router. Switches the visible screen on `SessionStore.phase`.
@@ -19,44 +20,52 @@ struct RootView: View {
             switch session.phase {
             case .bootstrapping, .validating:
                 BootstrapView(message: session.phase == .validating ? "Checking with GitHub…" : "Loading…")
+                    .modifier(BarePhaseToolbarChrome())
             case .needsInvite:
                 InviteView()
+                    .modifier(BarePhaseToolbarChrome())
             case .ready:
+                // No outer toolbar / visibility modifier on `.ready`.
+                // Match Mail.app's pattern: let NavigationSplitView's
+                // own toolbar settle into the macOS 26 default
+                // (soft scroll-edge fade tracking the chat ScrollView's
+                // `.softScrollEdges()`). Adding any
+                // `.toolbarBackgroundVisibility` modifier at this
+                // level — even `.automatic` — appears to interfere
+                // with the system's auto-settle path and causes the
+                // fade to vanish on first sidebar toggle / resize.
                 ReadyView()
             case .error(let message):
                 ErrorView(message: message)
+                    .modifier(BarePhaseToolbarChrome())
             }
         }
         .environment(navigation)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(WindowBackground())
         .navigationTitle("Curvy")
-        // The phantom .principal placeholder is what makes macOS 26
-        // adopt the unified titlebar shape (rounded corners, inset
-        // traffic lights) on phases that don't declare their own
-        // toolbar items. Without it, BootstrapView / InviteView /
-        // ErrorView render under the legacy thin titlebar and jolt
-        // visibly when transitioning into the chat.
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Color.clear.frame(width: 0, height: 0)
+    }
+}
+
+/// Toolbar setup for the bare phases (no `NavigationSplitView`).
+/// The phantom `.principal` placeholder coaxes macOS 26 into the
+/// unified titlebar shape (rounded corners, inset traffic lights);
+/// the explicit `.hidden` visibility gives those phases a fully
+/// transparent toolbar over the window background.
+///
+/// Deliberately NOT applied on `.ready` — that phase relies on
+/// `NavigationSplitView`'s own toolbar resolution, and any
+/// `.toolbarBackgroundVisibility` modifier in the ancestor chain
+/// breaks the soft scroll-edge fade after the first interaction.
+private struct BarePhaseToolbarChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Color.clear.frame(width: 0, height: 0)
+                }
             }
-        }
-        // EXPERIMENT: hide the toolbar's material fill unconditionally
-        // to test whether `.softScrollEdges()` on ChatView's ScrollView
-        // still produces a visible fade against scrolled message
-        // bubbles. Apple's docs treat toolbar-fill and scroll-edge
-        // effect as independent layers; an earlier observation in this
-        // session suggested they were fused, but that observation
-        // wasn't a clean controlled test.
-        //
-        // Verify: cold launch chat, scroll a real bubble through the
-        // top edge area, check if the bubble's pixels softly fade as
-        // they approach the titlebar.
-        //   - fade visible  → layers are independent, keep .hidden
-        //   - fade missing  → layers are fused on macOS 26, restore
-        //                      the phase-gated `Visibility` switch
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
     }
 }
 
@@ -84,6 +93,13 @@ private struct ReadyView: View {
             detail
         }
         .navigationSplitViewStyle(.balanced)
+        // Zero-size AppKit nudge that forces the window through a
+        // second layout pass after first appear. Fixes macOS 26's
+        // NSScrollView/NavigationSplitView toolbar settle bug —
+        // without it, the toolbar paints its fallback material
+        // strip on cold launch until any user gesture forces a
+        // layout. See FB21850950 + WWDC25 session 310.
+        .background(ToolbarSettleNudge().frame(width: 0, height: 0))
         // Whenever the active conversation flips to a DM that doesn't
         // yet have a poller, spin one up. The result mutates `store.
         // pollers` (Observable), so the detail view re-renders once
@@ -295,4 +311,45 @@ private struct ErrorView: View {
         }
         .padding(40)
     }
+}
+
+/// Bridges to AppKit to force the window through a second layout pass
+/// shortly after first appear. AppKit-native apps get this for free
+/// via `NSWindow.windowDidUpdate` -> `NSToolbar.validateVisibleItems()`,
+/// which is why Mail.app's title-bar settles in ~1 second on cold
+/// launch without user input. SwiftUI's `WindowGroup` doesn't fire that
+/// validation eagerly, so on macOS 26 with `NavigationSplitView`
+/// detail content that isn't geometry-stable on first pass, the
+/// `NSScrollView` registration with the title-bar floating-elements
+/// layer is skipped and the toolbar paints its fallback material strip
+/// instead of yielding to the scroll-edge effect — until any later
+/// layout invalidation (sidebar toggle, resize, click) re-runs
+/// registration. See FB21850950 and WWDC25 session 310 "Build an
+/// AppKit app with the new design" for the scroll-edge-effect
+/// ownership model.
+///
+/// Two nested `DispatchQueue.main.async` calls: the outer waits for
+/// the NSView to attach to a window, the inner waits one more runloop
+/// tick so the first layout pass has committed before we invalidate
+/// it.
+private struct ToolbarSettleNudge: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        // Programmatically resize the window by 1pt and back on the
+        // next runloop tick. This is the literal mechanism that the
+        // user's manual resize uses to force macOS 26 to re-run the
+        // NSScrollView <-> title-bar adjacency registration that the
+        // bug skips on first pass. `validateVisibleItems()` and
+        // `tile()` were not enough — only a real frame change
+        // triggers the registration path. FB21850950.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            guard let window = view.window else { return }
+            let frame = window.frame
+            window.setFrame(frame.insetBy(dx: 0, dy: -1), display: false)
+            window.setFrame(frame, display: true)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
