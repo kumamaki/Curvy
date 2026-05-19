@@ -10,6 +10,10 @@ struct CurvyApp: App {
     @State private var identityRegistry: IdentityRegistry
     @State private var notificationDelegate = NotificationDelegate()
     private let modelContainer: ModelContainer
+    /// One shared `Preferences` instance owned by the App so Debug
+    /// helpers (persona swap) can mutate the same in-memory state the
+    /// `MessageStore` and its pollers read from.
+    private let preferences: Preferences
     // Must be a stored `@State` — Sparkle stops the updater if this is released.
     @State private var updateMonitor = UpdateMonitor()
 
@@ -41,6 +45,8 @@ struct CurvyApp: App {
             fatalError("Could not create ModelContainer for Curvy schema: \(error)")
         }
         self.modelContainer = container
+        let preferences = Preferences()
+        self.preferences = preferences
         // Autosave fires a runloop timer that calls DefaultStore.save →
         // performAndWait on the MOC queue. After long inactivity (Mac sleep,
         // scene backgrounded, error backoff stretched to 300s) the dirty set
@@ -55,6 +61,7 @@ struct CurvyApp: App {
         self._identityRegistry = State(initialValue: registry)
         self._messages = State(initialValue: MessageStore(
             modelContext: container.mainContext,
+            preferences: preferences,
             identityRegistry: registry
         ))
     }
@@ -79,10 +86,11 @@ struct CurvyApp: App {
                     async let _ = Notifier.live.requestAuthorization()
                     await session.bootstrap()
                 }
-                .task(id: session.currentInvite?.token) {
-                    // Toggle polling whenever the active invite changes.
-                    // Keying on the PAT is enough — friend rotations
-                    // produce a new PAT, sign-out nils it out.
+                .task(id: session.effectiveIdentityKey) {
+                    // Toggle polling whenever the active identity
+                    // changes — invite swap (sign-out / rotation) or
+                    // Debug persona adoption. `effectiveIdentityKey`
+                    // combines both into one rebind handle.
                     if let invite = session.currentInvite {
                         let identity = session.identity(displayName: messages.displayName)
                         messages.start(
@@ -108,6 +116,9 @@ struct CurvyApp: App {
                 }
                 .disabled(session.currentInvite == nil)
             }
+            #if DEBUG
+            DebugCommands(session: session, preferences: preferences)
+            #endif
         }
         .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)

@@ -42,6 +42,9 @@ final class SessionStore {
     /// for the process lifetime and survives `signOut()` so re-
     /// onboarding with the same friends preserves identity.
     /// Nil only before the first successful bootstrap; never reset.
+    /// Tracked privately so the Debug persona overlay can swap it
+    /// without rerunning Keychain I/O; external callers read it as
+    /// they always did.
     private(set) var myUserID: UUID?
 
     /// This device's Curve25519 key-agreement private key. Same
@@ -50,6 +53,31 @@ final class SessionStore {
     /// because the typed key isn't `Hashable` and the observation
     /// graph has no business firing on it.
     @ObservationIgnored private(set) var myPrivateKey: Curve25519.KeyAgreement.PrivateKey?
+
+    #if DEBUG
+    /// The currently-adopted Debug persona, or `nil` for the real
+    /// loaded identity. Drives the menu's check state and contributes
+    /// to `effectiveIdentityKey` so `.task(id:)` reruns on every swap.
+    private(set) var activePersona: Persona?
+
+    @ObservationIgnored private var stashedRealUserID: UUID?
+    @ObservationIgnored private var stashedRealPrivateKey: Curve25519.KeyAgreement.PrivateKey?
+    @ObservationIgnored private var stashedRealDisplayName: String?
+    #endif
+
+    /// Identifier whose change indicates "the identity in use just
+    /// shifted — restart polling." Combines the active invite's token
+    /// with the active persona id (Debug). Used by `CurvyApp` as the
+    /// `.task(id:)` key.
+    var effectiveIdentityKey: String {
+        let tokenPart = currentInvite?.token ?? ""
+        #if DEBUG
+        let personaPart = activePersona?.id.uuidString ?? ""
+        return "\(tokenPart)|\(personaPart)"
+        #else
+        return tokenPart
+        #endif
+    }
 
     @ObservationIgnored private let keychain: KeychainStore
     @ObservationIgnored private let github: GitHubClient
@@ -187,4 +215,47 @@ final class SessionStore {
         let data = try JSONEncoder().encode(invite)
         try keychain.write(account: KeychainStore.Account.invite, value: data)
     }
+
+    #if DEBUG
+    // MARK: - Debug personas
+
+    /// Adopt a Debug persona — temporarily swap this device's identity
+    /// to the persona's stable UUID + Curve25519 keypair, and override
+    /// the in-memory display name. Pass `nil` to restore the real
+    /// loaded identity.
+    ///
+    /// The display name override is transient — `Preferences.set-
+    /// DisplayNameTransient` deliberately skips UserDefaults
+    /// persistence, so a crash mid-persona can't corrupt the user's
+    /// real preference.
+    func adopt(persona: Persona?, preferences: Preferences) {
+        if stashedRealUserID == nil {
+            stashedRealUserID = myUserID
+            stashedRealPrivateKey = myPrivateKey
+            stashedRealDisplayName = preferences.displayName
+        }
+        if let persona {
+            guard
+                let raw = Data(base64Encoded: persona.privKeyB64),
+                let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw)
+            else {
+                AppLog.session.error("persona <\(persona.displayName, privacy: .public)> has unusable private key")
+                return
+            }
+            myUserID = persona.id
+            myPrivateKey = key
+            preferences.setDisplayNameTransient(persona.displayName)
+            activePersona = persona
+            AppLog.session.pub("adopted persona <\(persona.displayName)>")
+        } else {
+            myUserID = stashedRealUserID
+            myPrivateKey = stashedRealPrivateKey
+            if let stashedRealDisplayName {
+                preferences.setDisplayNameTransient(stashedRealDisplayName)
+            }
+            activePersona = nil
+            AppLog.session.pub("restored real identity")
+        }
+    }
+    #endif
 }
