@@ -510,6 +510,13 @@ struct GitHubClient: Sendable {
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 15
+        // GitHub's list endpoints respond with Cache-Control: private,
+        // max-age=60. URLSession's default cache honors that and serves
+        // stale list bodies for up to a minute after a POST — invisible
+        // to the poller, looks like 1-2 min lag on simulate-inbound and
+        // real inbound alike. We never want HTTP caching in this client.
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
 
