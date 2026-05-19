@@ -41,6 +41,13 @@ final class ConversationPoller {
     let postsNotifications: Bool
 
     private(set) var status: Status = .idle
+    /// Flips true around the network call in `pollOnce`. Drives the
+    /// top-right spinner in the chat toolbar so the user has a visible
+    /// signal that the app is actively checking for new messages, vs.
+    /// idling between ticks. Distinct from `status` — which tracks the
+    /// loop's *health* (.polling / .error) and never goes back to
+    /// .idle once the loop is running.
+    private(set) var isRefreshing: Bool = false
     private(set) var hasOlderMessages: Bool = false
     private(set) var isLoadingOlderMessages: Bool = false
     /// Count of unread, non-self messages in this conversation.
@@ -582,20 +589,66 @@ final class ConversationPoller {
     // MARK: - Polling
 
     func pollOnce() async {
+        let since = pollCursor()
+        let sinceDesc = since.map { ISO8601DateFormatter().string(from: $0) } ?? "nil"
+        let t0 = ContinuousClock.now
+        logger.pub("[poll] \(self.conversationID) → GET comments since=\(sinceDesc)")
+        isRefreshing = true
+        defer { isRefreshing = false }
         do {
-            let since = pollCursor()
             let comments = try await github.listComments(
                 invite: invite,
                 issueNumber: issueNumber,
-                since: since
+                since: since,
+                timeout: 5
             )
+            let netElapsed = t0.duration(to: .now)
+            let countBefore = currentMessageCount()
             await decryptAndIngest(comments)
+            let countAfter = currentMessageCount()
+            let total = t0.duration(to: .now)
+            logger.pub("[poll] \(self.conversationID) ← \(comments.count) returned, +\(countAfter - countBefore) new, net=\(Self.ms(netElapsed))ms total=\(Self.ms(total))ms")
             consecutiveErrors = 0
             if status != .polling { status = .polling }
         } catch {
-            consecutiveErrors += 1
-            status = .error("\(error)")
+            let elapsed = t0.duration(to: .now)
+            // A poll timeout is the *expected* outcome when GitHub
+            // (or the edge between us and them) stalls the socket — we
+            // deliberately set a tight 5s timeout on listComments so a
+            // hung connection drops fast and the next tick can retry.
+            // Treat it as "no-op tick", not a real error: don't bump
+            // consecutiveErrors (which would feed exp backoff, slowing
+            // polling exactly when we want it snappy) and don't flip
+            // status to .error (which would paint the toolbar Offline
+            // for a glitch the user has no agency over).
+            if Self.isTimeout(error) {
+                logger.warning("[poll] \(self.conversationID, privacy: .public) timed out after \(Self.ms(elapsed), privacy: .public)ms — retrying on normal cadence")
+            } else {
+                logger.warning("[poll] \(self.conversationID, privacy: .public) failed after \(Self.ms(elapsed), privacy: .public)ms: \(String(describing: error), privacy: .public)")
+                consecutiveErrors += 1
+                status = .error("\(error)")
+            }
         }
+    }
+
+    /// Treat URLError.timedOut and equivalents as a benign retry signal
+    /// rather than a hard failure. We match on the NSError bridge so we
+    /// don't have to import URLError-specific machinery here.
+    private static func isTimeout(_ error: any Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut
+    }
+
+    private func currentMessageCount() -> Int {
+        let convID = conversationID
+        let descriptor = FetchDescriptor<CachedMessage>(
+            predicate: #Predicate { $0.conversationID == convID }
+        )
+        return (try? modelContext.fetchCount(descriptor)) ?? 0
+    }
+
+    private static func ms(_ duration: Duration) -> Int {
+        Int(duration.components.seconds * 1000 + duration.components.attoseconds / 1_000_000_000_000_000)
     }
 
     private func seedInitialHistoryIfNeeded() async {
@@ -695,10 +748,12 @@ final class ConversationPoller {
     private func runPollLoop() async {
         while !Task.isCancelled {
             await pollOnce()
+            let focused = isFocused()
             let interval = Self.nextInterval(
-                focused: isFocused(),
+                focused: focused,
                 consecutiveErrors: consecutiveErrors
             )
+            logger.pub("[poll] \(self.conversationID) sleep=\(interval) focused=\(focused) errs=\(self.consecutiveErrors)")
             try? await Task.sleep(for: interval)
         }
     }

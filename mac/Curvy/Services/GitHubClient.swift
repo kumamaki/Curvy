@@ -140,7 +140,8 @@ struct GitHubClient: Sendable {
         issueNumber: Int = RoomConfig.issueNumber,
         since: Date? = nil,
         page: Int = 1,
-        perPage: Int = 100
+        perPage: Int = 100,
+        timeout: TimeInterval? = nil
     ) async throws -> [IssueComment] {
         var query: [URLQueryItem] = [
             URLQueryItem(name: "per_page", value: "\(perPage)"),
@@ -155,7 +156,8 @@ struct GitHubClient: Sendable {
         let request = try authenticatedRequest(
             path: "/repos/\(invite.owner)/\(invite.repo)/issues/\(issueNumber)/comments",
             queryItems: query,
-            token: invite.token
+            token: invite.token,
+            timeout: timeout
         )
         let data = try await execute(request)
         do {
@@ -478,7 +480,8 @@ struct GitHubClient: Sendable {
         queryItems: [URLQueryItem] = [],
         method: String = "GET",
         body: Data? = nil,
-        token: String
+        token: String,
+        timeout: TimeInterval? = nil
     ) throws -> URLRequest {
         guard var components = URLComponents(string: "https://api.github.com\(path)") else {
             throw GitHubError.invalidURL
@@ -492,6 +495,9 @@ struct GitHubClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.httpBody = body
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")

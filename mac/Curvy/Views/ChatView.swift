@@ -153,13 +153,23 @@ struct ChatView: View {
             // is actively checking for new messages — separate from the
             // Live/Offline subtitle which tracks the loop's *health*,
             // not each tick.
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .opacity(poller.isRefreshing ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.18), value: poller.isRefreshing)
-                }
+            //
+            // Anchored top-trailing on the chat surface, then negatively
+            // offset up so it visually lands inside the window toolbar
+            // band. We do this instead of `.toolbar { ToolbarItem }`
+            // because macOS 26 auto-wraps toolbar items in a glass
+            // capsule we couldn't kill cleanly — the offset trick keeps
+            // it bg-free while still living "in the topbar".
+            .overlay(alignment: .topTrailing) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .controlSize(.small)
+                    .scaleEffect(1.1)
+                    .opacity(poller.isRefreshing ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.18), value: poller.isRefreshing)
+                    .padding(.trailing, 16)
+                    .offset(y: -36)
+                    .allowsHitTesting(false)
             }
             .task {
                 poller.markRead()
