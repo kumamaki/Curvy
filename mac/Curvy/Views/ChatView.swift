@@ -46,19 +46,31 @@ struct ChatView: View {
     // jump-to-parent) route through this state. The onChange inside
     // ScrollViewReader consumes it and calls proxy.scrollTo.
     @State private var externalScroll: ExternalScrollRequest?
+    // Geometry mirror: viewport bottom is within 24pt of content bottom.
+    // Drives the jump-to-latest pill and the unread reset only.
     @State private var isPinnedToBottom: Bool = true
+    // User intent flag. Updated at the END of a user-driven scroll
+    // gesture (`onScrollPhaseChange`, when interacting/decelerating
+    // transitions to idle): if gap > 24pt at that moment, flips TRUE;
+    // otherwise FALSE. Programmatic scrolls (.animating phase) never
+    // touch it. Explicit "back to tail" actions (send, pill tap, scene
+    // resume) also flip it FALSE directly. Inbound auto-follow gates
+    // on this — NOT on `isPinnedToBottom`, because cold-load and
+    // animated-scroll landings can leave gap > 24pt while the user
+    // perceives "at bottom".
+    @State private var userScrolledAway: Bool = false
+    // Live gap (contentSize.h - offset.y - container.h), updated from
+    // the geometry projection closure. Read at end-of-scroll-gesture
+    // to decide intent — the projection's boolean (`atBottom`) only
+    // emits when crossing the 24pt threshold, so it misses scrolls
+    // that happen entirely within the "scrolled-away" zone.
+    @State private var currentBottomGap: CGFloat = 0
     // Flips true the first time `cachedRows` becomes non-empty. Used to
     // gate the push-up animation (the initial cold-load shouldn't
     // animate — it's not an insert, it's the world appearing) and the
     // jump-to-latest pill (which would otherwise flash on cold load
     // before scroll geometry settles).
     @State private var didSeed: Bool = false
-    // One-shot override of `isPinnedToBottom` for the next bubble that
-    // arrives. Set by `send()` so my own outgoing message yanks me to
-    // the bottom even if I was reading scrollback. Consumed (reset to
-    // false) by the auto-follow handler on the very next bubble id
-    // change.
-    @State private var forceFollowNextBubble: Bool = false
     // Counter for the "↓ N new" pill. Incremented when a new bubble
     // lands while the user is in scrollback. The geometry callback
     // resets it to zero the moment the user returns to the bottom edge.
@@ -136,6 +148,19 @@ struct ChatView: View {
             )
             .navigationTitle(title)
             .navigationSubtitle(statusSubtitle)
+            // Tiny indeterminate spinner that shows while `pollOnce` is
+            // awaiting the GitHub response. Visible signal that the app
+            // is actively checking for new messages — separate from the
+            // Live/Offline subtitle which tracks the loop's *health*,
+            // not each tick.
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .opacity(poller.isRefreshing ? 1 : 0)
+                        .animation(.easeInOut(duration: 0.18), value: poller.isRefreshing)
+                }
+            }
             .task {
                 poller.markRead()
             }
@@ -155,6 +180,7 @@ struct ChatView: View {
                     // looking at the screen on resume, a sudden
                     // scroll would feel jarring.
                     if wasPinnedAtBackground, let lastID = cachedRows.last?.id {
+                        userScrolledAway = false
                         externalScroll = ExternalScrollRequest(id: lastID, anchor: .bottom, animated: false)
                     }
                 } else {
@@ -420,12 +446,25 @@ struct ChatView: View {
     }
 
     private var messageList: some View {
-        // ScrollViewReader so `proxy.scrollTo` is available inside the
-        // single messages.onChange handler. `scrollPosition.scrollTo`
-        // on macOS 26 doesn't animate within `withAnimation` (completes
-        // synchronously, no visible scroll), so all programmatic
-        // scrolls use the proxy API. We still keep `.scrollPosition`
-        // for the geometry-driven pin tracking.
+        // Scroll architecture:
+        //   - `.defaultScrollAnchor(.bottom)` — initial cold-load lands
+        //     at the latest message.
+        //   - Auto-follow on inbound: `proxy.scrollTo(lastID, .bottom)`
+        //     dispatched from a `Task` after `Task.sleep(.milliseconds(16))`
+        //     (one display frame). The sleep is load-bearing because:
+        //       • `.scrollPosition($pos, edge: .bottom)` has confirmed
+        //         bugs on macOS 26 (Apple Forum #761014).
+        //       • `.defaultScrollAnchor(.bottom, for: .sizeChanges)` on
+        //         LazyVStack anchors to intermediate measurements during
+        //         lazy materialization, causing visible drift upward.
+        //       • `withAnimation { } completion:` has a Swift 6.2
+        //         regression where completion can fire pre-commit.
+        //       • `Task.yield()` (one runloop hop) is insufficient —
+        //         LazyVStack needs two-ish passes to measure the new
+        //         row's frame before the proxy can find it.
+        //     16ms is one display frame; deterministic enough.
+        //   - `ScrollViewReader` + `proxy.scrollTo` for explicit jumps:
+        //     pill tap, reply chip, scene resume, pagination restore.
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(spacing: 0) {
@@ -448,17 +487,7 @@ struct ChatView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 12)
-            // No bottom padding: `proxy.scrollTo(id, anchor: .bottom)`
-            // aligns the row's bottom with the viewport bottom, and
-            // any padding INSIDE `.scrollTargetLayout()` creates an
-            // irrecoverable gap below it. Breathing room comes from
-            // the composer's safe-area inset instead.
         }
-        // defaultScrollAnchor pins the initial viewport to the bottom
-        // on cold launch without any programmatic scrollTo call. No
-        // scrollPosition binding or scrollTargetLayout: those required
-        // SwiftUI to walk all 200 rows per frame to identify which one
-        // was at the anchor, which was O(N) per scroll event.
         .defaultScrollAnchor(.bottom)
         .softScrollEdges()
         .onChange(of: externalScroll) { _, req in
@@ -490,6 +519,23 @@ struct ChatView: View {
             scrollEdgeState(geometry)
         } action: { _, snap in
             handleScrollEdgeState(snap)
+        }
+        .onScrollPhaseChange { old, new in
+            // Update userScrolledAway only on end-of-user-gesture. macOS
+            // user-driven phases are `.interacting` (drag) and the
+            // post-release `.decelerating`. Programmatic scrolls go
+            // through `.animating` — explicitly excluded so our own
+            // proxy.scrollTo doesn't trip the gate. Reading the live
+            // gap from a state set inside the geometry projection
+            // closure, because the projection's boolean-only output
+            // misses scrolls that stay within the scrolled-away zone.
+            let endedUserScroll = (old == .interacting || old == .decelerating) && new == .idle
+            guard endedUserScroll else { return }
+            let nowAway = currentBottomGap > 24
+            if userScrolledAway != nowAway {
+                AppLog.ui.pub("[intent] \(userScrolledAway) → \(nowAway) (gap=\(Int(currentBottomGap))pt)")
+                userScrolledAway = nowAway
+            }
         }
         .task(id: highlightedID) { await clearHighlightAfterDelay() }
         // Pill + update overlays carry their own .animation modifiers
@@ -553,6 +599,7 @@ struct ChatView: View {
     private func scrollEdgeState(_ geometry: ScrollGeometry) -> ScrollEdgeState {
         let gap = geometry.contentSize.height
             - (geometry.contentOffset.y + geometry.containerSize.height)
+        currentBottomGap = gap
         return ScrollEdgeState(
             atBottom: gap <= 24,
             nearTop: geometry.contentOffset.y < 100
@@ -591,16 +638,15 @@ struct ChatView: View {
             && previousTailID != nil
             && nextTailID != nil
             && previousTailID != nextTailID
-        let shouldFollow = isTailInsert && (forceFollowNextBubble || isPinnedToBottom)
-        if isTailInsert {
-            forceFollowNextBubble = false
-        }
+        // Auto-follow decision: user intent (sticky), not geometry.
+        // `userScrolledAway` flips true only when the user actively
+        // scrolls up via gesture. Cold-load landings, programmatic
+        // scrolls, and animated content shifts don't touch it — they
+        // can leave gap > 24pt without meaning "user is in scrollback."
+        let shouldFollow = !userScrolledAway
 
-        AppLog.ui.pub("[rows] rebuild prev=\(cachedRows.count) next=\(nextRows.count) tailChanged=\(previousTailID != nextTailID) didSeed=\(didSeed) isTailInsert=\(isTailInsert) shouldFollow=\(shouldFollow)")
+        AppLog.ui.pub("[rows] rebuild prev=\(cachedRows.count) next=\(nextRows.count) didSeed=\(didSeed) isTailInsert=\(isTailInsert) userScrolledAway=\(userScrolledAway) shouldFollow=\(shouldFollow)")
 
-        // `rows.mutate` brackets the synchronous cachedRows assignment so
-        // an Instruments trace can isolate the row-replace cost from the
-        // wider `messages.change` interval (which also covers buildRows).
         let mutateInterval = AppLog.signposter.beginInterval("rows.mutate", "n=\(nextRows.count) tailInsert=\(isTailInsert)")
         if isTailInsert, !reduceMotion {
             withAnimation(SendAnimation.pushUp) {
@@ -615,62 +661,44 @@ struct ChatView: View {
         cachedKnownSenders = knownSenders
         AppLog.signposter.endInterval("rows.mutate", mutateInterval)
 
-        let wasFirstLoad = !didSeed && !cachedRows.isEmpty
-        if wasFirstLoad {
+        if !didSeed, !cachedRows.isEmpty {
             didSeed = true
         }
 
-        let needsTailScroll = (shouldFollow || wasFirstLoad) && nextTailID != nil
-        let needsAnchorRestore = anchorID != nil && cachedRows.contains(where: { $0.id == anchorID })
-        guard needsTailScroll || needsAnchorRestore else { return }
-
-        // Yield once so SwiftUI commits layout for the row mutation
-        // above. proxy.scrollTo called inline resolves against
-        // pre-mutation geometry and lands short. This Task is the ONLY
-        // hop we keep — the row rebuild above runs synchronously on the
-        // same runloop tick as the SwiftData write that triggered us,
-        // so own-sends paint without a perceptible delay.
-        let tailID = needsTailScroll ? nextTailID : nil
-        let restoreID = needsAnchorRestore ? anchorID : nil
-        let useInstant = wasFirstLoad || reduceMotion
-        Task { @MainActor in
-            await Task.yield()
-            if let tailID {
-                if useInstant {
-                    var t = Transaction(); t.disablesAnimations = true
-                    withTransaction(t) { proxy.scrollTo(tailID, anchor: .bottom) }
-                    AppLog.ui.pub("[scroll] instant → \(tailID)")
-                } else {
-                    AppLog.ui.pub("[scroll] animated → \(tailID)")
-                    withAnimation(SendAnimation.scroll) {
-                        proxy.scrollTo(tailID, anchor: .bottom)
-                    } completion: {
-                        // Corrective pass: when a date separator is inserted
-                        // alongside the new row, its height isn't in geometry
-                        // when the spring's target is resolved, so the row
-                        // lands short of the viewport bottom. Snap flush
-                        // after layout settles. No-op without a separator.
-                        var t = Transaction(); t.disablesAnimations = true
-                        withTransaction(t) { proxy.scrollTo(tailID, anchor: .bottom) }
-                    }
+        // Auto-follow inbound + own-send. See the messageList comment for
+        // why this path exists and why the 16ms wait is load-bearing.
+        if isTailInsert, shouldFollow, let lastID = nextTailID {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(16))
+                AppLog.ui.pub("[follow] proxy.scrollTo → \(lastID)")
+                withAnimation(SendAnimation.scroll) {
+                    proxy.scrollTo(lastID, anchor: .bottom)
                 }
-                isPinnedToBottom = true
             }
-            if let restoreID {
-                needsScrollRestoreID = nil
+        }
+
+        // Pagination restore: we just prepended older rows; the user
+        // was reading some row that's now mid-list. proxy.scrollTo
+        // it to keep their reading position stable. No auto-follow
+        // interaction — they're nowhere near the bottom edge.
+        if let restoreID = anchorID, cachedRows.contains(where: { $0.id == restoreID }) {
+            needsScrollRestoreID = nil
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(16))
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) { proxy.scrollTo(restoreID, anchor: .top) }
             }
         }
     }
 
-    /// Geometry tick → `isPinnedToBottom` mirror + unread reset +
-    /// near-top history pagination trigger. No suppression flag: if a
-    /// programmatic scroll briefly flips us off-bottom mid-spring,
-    /// the next tick at `atBottom=true` restores pin and clears unread.
+    /// Geometry tick → `isPinnedToBottom` mirror + `followTail` flip
+    /// Two jobs: (1) mirror geometry into `isPinnedToBottom` for the pill
+    /// + unread reset, (2) fire history pagination near the top.
+    /// Intent (userScrolledAway) is updated from `.onScrollPhaseChange`
+    /// at end-of-gesture, not here — projection thresholds miss scrolls
+    /// that happen entirely within the "scrolled-away" zone.
     private func handleScrollEdgeState(_ snap: ScrollEdgeState) {
         if isPinnedToBottom != snap.atBottom {
-            AppLog.ui.pub("[geom] isPinned flip \(isPinnedToBottom) → \(snap.atBottom)")
             isPinnedToBottom = snap.atBottom
         }
         if snap.atBottom, unreadInScrollback != 0 {
@@ -710,6 +738,7 @@ struct ChatView: View {
     /// pill via the `pillVisible` predicate.
     private func jumpToLatest() {
         guard let lastID = cachedRows.last?.id else { return }
+        userScrolledAway = false
         externalScroll = ExternalScrollRequest(id: lastID, anchor: .bottom, animated: !reduceMotion)
     }
 
@@ -739,19 +768,17 @@ struct ChatView: View {
         imageDraft = nil
         replyingTo = nil
 
-        // Sending while in scrollback is an explicit "I'm here, in
-        // the conversation" act — yank the user to the bottom on the
-        // next bubble arrival regardless of `isPinnedToBottom`. The
-        // store inserts the optimistic row inside the Task below;
-        // when @Query observes it, our auto-follow handler picks up
-        // this flag, follows once, and resets it.
-        forceFollowNextBubble = true
+        // Sending is an explicit "I'm here, in the conversation" act.
+        // Clear scrollback intent so the optimistic row that lands
+        // microseconds from now (and every reply that follows it)
+        // auto-follows — even if the user was reading scrollback.
+        userScrolledAway = false
 
         // Visual ack of the send tap. Composer reads `sendPulseTick`
         // and replays a tinted-circle scale+fade behind the send glyph.
         // Cheap, view-local, doesn't touch SwiftData or the row list.
         sendPulseTick &+= 1
-        AppLog.ui.pub("[send] tap → forceFollow=true pulseTick=\(sendPulseTick) isPinned=\(isPinnedToBottom) rows=\(cachedRows.count)")
+        AppLog.ui.pub("[send] tap → userScrolledAway=false pulseTick=\(sendPulseTick) rows=\(cachedRows.count)")
 
         // Synchronous optimistic insert for the TEXT path. Hits
         // SwiftData on the same runloop tick as the tap, so the
