@@ -112,7 +112,7 @@ struct DebugSimulateInboundView: View {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
-                                .tint(.white)
+                                .colorScheme(.dark)
                             Text("Sending…")
                         }
                         .foregroundStyle(.white)
