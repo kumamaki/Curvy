@@ -110,11 +110,15 @@ struct DebugSimulateInboundView: View {
                 } label: {
                     if sending {
                         HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
                             Text("Sending…")
                         }
+                        .foregroundStyle(.white)
                     } else {
                         Text("Send")
+                            .foregroundStyle(.white)
                     }
                 }
                 .keyboardShortcut(.return)
