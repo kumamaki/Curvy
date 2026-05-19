@@ -208,6 +208,19 @@ struct MessageRow: View {
             .accessibilityLabel("Sent at \(message.sentAt.formatted(date: .omitted, time: .shortened))")
     }
 
+    /// Replaces `timestampInline` while the message is in-flight
+    /// (`kind == .pending`). Sized + tinted to occupy the same visual
+    /// slot as the 10pt timestamp so the bubble doesn't reflow when
+    /// `commitPending` swaps `.pending` → `.text`.
+    private var pendingSpinner: some View {
+        ProgressView()
+            .progressViewStyle(.circular)
+            .controlSize(.mini)
+            .tint(Color.white.opacity(0.7))
+            .frame(height: 12)
+            .accessibilityLabel("Sending")
+    }
+
     /// Visible whenever the row is hovered OR any inline action button
     /// is hovered. The OR is what makes the buttons reachable: when
     /// the cursor crosses the 6pt gap between bubble and button, the
@@ -379,7 +392,11 @@ struct MessageRow: View {
                         )
                     }
 
-                    timestampInline
+                    if isOptimistic {
+                        pendingSpinner
+                    } else {
+                        timestampInline
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, replyTarget != nil ? 50 : 9)
