@@ -75,7 +75,7 @@ struct CurvyApp: App {
                 .environment(updateMonitor)
                 .modelContainer(modelContainer)
                 .tint(Color.curvyBrand)
-                .frame(minWidth: 520, minHeight: 480)
+                .frame(minWidth: 720, minHeight: 560)
                 .task {
                     let center = UNUserNotificationCenter.current()
                     center.delegate = notificationDelegate
@@ -122,7 +122,7 @@ struct CurvyApp: App {
         }
         .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 680, height: 720)
+        .defaultSize(width: 820, height: 760)
     }
 }
 

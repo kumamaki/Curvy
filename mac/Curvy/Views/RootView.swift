@@ -31,11 +31,32 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(WindowBackground())
         .navigationTitle("Curvy")
+        // The phantom .principal placeholder is what makes macOS 26
+        // adopt the unified titlebar shape (rounded corners, inset
+        // traffic lights) on phases that don't declare their own
+        // toolbar items. Without it, BootstrapView / InviteView /
+        // ErrorView render under the legacy thin titlebar and jolt
+        // visibly when transitioning into the chat.
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Color.clear.frame(width: 0, height: 0)
             }
         }
+        // EXPERIMENT: hide the toolbar's material fill unconditionally
+        // to test whether `.softScrollEdges()` on ChatView's ScrollView
+        // still produces a visible fade against scrolled message
+        // bubbles. Apple's docs treat toolbar-fill and scroll-edge
+        // effect as independent layers; an earlier observation in this
+        // session suggested they were fused, but that observation
+        // wasn't a clean controlled test.
+        //
+        // Verify: cold launch chat, scroll a real bubble through the
+        // top edge area, check if the bubble's pixels softly fade as
+        // they approach the titlebar.
+        //   - fade visible  → layers are independent, keep .hidden
+        //   - fade missing  → layers are fused on macOS 26, restore
+        //                      the phase-gated `Visibility` switch
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
     }
 }
 
@@ -61,7 +82,6 @@ private struct ReadyView: View {
                 .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
         } detail: {
             detail
-                .frame(minWidth: 480, minHeight: 600)
         }
         .navigationSplitViewStyle(.balanced)
         // Whenever the active conversation flips to a DM that doesn't
@@ -173,18 +193,33 @@ private struct WindowBackground: View {
     }
 }
 
-/// Per-pixel film grain rendered directly into SwiftUI's draw tree
-/// via `Canvas`. Skipping the NSImage / `NSColor(patternImage:)`
-/// route because that bridge silently flattens to a single sampled
-/// color in SwiftUI's Metal-backed renderer — pattern semantics
-/// don't survive the AppKit→SwiftUI hop.
-///
-/// Density: roughly one fleck per 14 sq pt. On a 680×720 window
-/// that's about 35k 1pt squares — Canvas chews through it without
-/// breaking a sweat, and only redraws when the window resizes.
-/// The seed is fixed so the grain is the same shape every launch
-/// (no shimmer between window resizes).
+/// Film grain rendered once at process start into a fixed-size bitmap
+/// and tiled across the window. The original `Canvas`-per-frame
+/// approach paid ~35k 1pt fills on every resize tick — most painfully
+/// visible during the NavigationSplitView sidebar reveal, which can
+/// grow the window if the default frame is narrower than sidebar +
+/// detail minimum. Tiling a cached image makes resize cost flat.
 private struct GrainOverlay: View {
+    var body: some View {
+        Image(nsImage: Self.tile)
+            .resizable(resizingMode: .tile)
+            .opacity(0.10)
+    }
+
+    /// 256×256 tile, ~4.7k flecks at the same one-fleck-per-14-sq-pt
+    /// density. Stretching the tile would shimmer; `.tile` keeps the
+    /// fleck size 1pt at every window size. Computed once per process.
+    private static let tile: NSImage = {
+        let size = CGSize(width: 256, height: 256)
+        let renderer = ImageRenderer(content: GrainTile(size: size))
+        renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
+        return renderer.nsImage ?? NSImage(size: size)
+    }()
+}
+
+private struct GrainTile: View {
+    let size: CGSize
+
     var body: some View {
         Canvas(opaque: false, rendersAsynchronously: false) { context, size in
             let count = Int(size.width * size.height / 14)
@@ -201,7 +236,7 @@ private struct GrainOverlay: View {
                 )
             }
         }
-        .opacity(0.10)
+        .frame(width: size.width, height: size.height)
     }
 }
 

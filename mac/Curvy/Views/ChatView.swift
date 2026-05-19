@@ -428,20 +428,22 @@ struct ChatView: View {
         // for the geometry-driven pin tracking.
         ScrollViewReader { proxy in
         ScrollView {
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 if poller.isLoadingOlderMessages {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 16)
                 }
                 ForEach(cachedRows) { row in
-                    if let sepDate = row.separatorDate {
-                        DateSeparatorView(date: sepDate)
+                    Group {
+                        if let sepDate = row.separatorDate {
+                            DateSeparatorView(date: sepDate)
+                        }
+                        messageRowView(for: row)
+                            .equatable()
+                            .padding(.top, row.separatorDate != nil ? 4 : row.isNewGroup ? 20 : 1)
                     }
-                    messageRowView(for: row)
-                        .equatable()
-                        .padding(.top, row.separatorDate != nil ? 4 : row.isNewGroup ? 20 : 1)
-                        .id(row.id)
+                    .id(row.id)
                 }
             }
             .padding(.horizontal, 16)
@@ -471,14 +473,14 @@ struct ChatView: View {
                 withTransaction(t) { proxy.scrollTo(req.id, anchor: req.anchor) }
             }
         }
-        // XOR-reduce to a single Int rather than allocating a [Int]
-        // array on every body pass (40×/sec during scroll).
-        // Collisions are astronomically unlikely with monotonically-
-        // increasing GitHub comment IDs; correctness is preserved.
-        .onChange(of: messages.reduce(into: 0) { $0 ^= $1.id }, initial: true) { _, _ in
-            Task { @MainActor in
-                await handleMessagesChange(proxy: proxy)
-            }
+        // Key on (count, last?.id) so the change detector reads two O(1)
+        // scalars instead of walking every comment on every body pass.
+        // Count catches inserts (including middle inserts from out-of-
+        // order polling); last?.id catches in-place id rotation
+        // (pending → committed) on the most recent row, which is the
+        // only mutation path that doesn't bump count.
+        .onChange(of: MessagesChangeKey(count: messages.count, lastID: messages.last?.id), initial: true) { _, _ in
+            handleMessagesChange(proxy: proxy)
         }
         .onChange(of: store.displayName) { _, _ in
             cachedRows = buildRows()
@@ -490,16 +492,24 @@ struct ChatView: View {
             handleScrollEdgeState(snap)
         }
         .task(id: highlightedID) { await clearHighlightAfterDelay() }
-        .overlay(alignment: .bottom) { jumpToLatestOverlay }
-        .overlay(alignment: .top) { updateAvailableOverlay }
-        .animation(
-            reduceMotion ? .linear(duration: 0) : .spring(response: 0.32, dampingFraction: 0.85),
-            value: pillVisible
-        )
-        .animation(
-            reduceMotion ? .linear(duration: 0) : .spring(response: 0.3, dampingFraction: 0.78),
-            value: updateMonitor.updateAvailable
-        )
+        // Pill + update overlays carry their own .animation modifiers
+        // so the curves don't apply to the scrolling row content. An
+        // .animation on the ScrollView itself would let every frame
+        // delta inside the row list ride the pill's spring curve.
+        .overlay(alignment: .bottom) {
+            jumpToLatestOverlay
+                .animation(
+                    reduceMotion ? .linear(duration: 0) : .spring(response: 0.32, dampingFraction: 0.85),
+                    value: pillVisible
+                )
+        }
+        .overlay(alignment: .top) {
+            updateAvailableOverlay
+                .animation(
+                    reduceMotion ? .linear(duration: 0) : .spring(response: 0.3, dampingFraction: 0.78),
+                    value: updateMonitor.updateAvailable
+                )
+        }
         } // ScrollViewReader
     }
 
@@ -570,7 +580,7 @@ struct ChatView: View {
     /// completion handler, no `isProgrammaticallyScrolling` flag —
     /// pin state is observed, not declared.
     @MainActor
-    private func handleMessagesChange(proxy: ScrollViewProxy) async {
+    private func handleMessagesChange(proxy: ScrollViewProxy) {
         let interval = AppLog.signposter.beginInterval("messages.change")
         defer { AppLog.signposter.endInterval("messages.change", interval) }
         let anchorID = needsScrollRestoreID
@@ -588,6 +598,10 @@ struct ChatView: View {
 
         AppLog.ui.pub("[rows] rebuild prev=\(cachedRows.count) next=\(nextRows.count) tailChanged=\(previousTailID != nextTailID) didSeed=\(didSeed) isTailInsert=\(isTailInsert) shouldFollow=\(shouldFollow)")
 
+        // `rows.mutate` brackets the synchronous cachedRows assignment so
+        // an Instruments trace can isolate the row-replace cost from the
+        // wider `messages.change` interval (which also covers buildRows).
+        let mutateInterval = AppLog.signposter.beginInterval("rows.mutate", "n=\(nextRows.count) tailInsert=\(isTailInsert)")
         if isTailInsert, !reduceMotion {
             withAnimation(SendAnimation.pushUp) {
                 cachedRows = nextRows
@@ -599,48 +613,53 @@ struct ChatView: View {
             cachedRows = nextRows
         }
         cachedKnownSenders = knownSenders
+        AppLog.signposter.endInterval("rows.mutate", mutateInterval)
 
         let wasFirstLoad = !didSeed && !cachedRows.isEmpty
         if wasFirstLoad {
             didSeed = true
         }
 
+        let needsTailScroll = (shouldFollow || wasFirstLoad) && nextTailID != nil
+        let needsAnchorRestore = anchorID != nil && cachedRows.contains(where: { $0.id == anchorID })
+        guard needsTailScroll || needsAnchorRestore else { return }
+
         // Yield once so SwiftUI commits layout for the row mutation
-        // above. proxy.scrollTo called inline here resolves against
-        // pre-mutation geometry and lands short.
-        await Task.yield()
-
-        if (shouldFollow || wasFirstLoad), let lastID = nextTailID {
-            if wasFirstLoad || reduceMotion {
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    proxy.scrollTo(lastID, anchor: .bottom)
-                }
-                AppLog.ui.pub("[scroll] instant → \(lastID)")
-            } else {
-                AppLog.ui.pub("[scroll] animated → \(lastID)")
-                withAnimation(SendAnimation.scroll) {
-                    proxy.scrollTo(lastID, anchor: .bottom)
-                } completion: {
-                    // Corrective pass: when a date separator is inserted
-                    // alongside the new row, its height isn't in geometry
-                    // when the spring's target is resolved, so the row
-                    // lands short of the viewport bottom. Snap flush after
-                    // layout settles. No-op when there's no separator.
+        // above. proxy.scrollTo called inline resolves against
+        // pre-mutation geometry and lands short. This Task is the ONLY
+        // hop we keep — the row rebuild above runs synchronously on the
+        // same runloop tick as the SwiftData write that triggered us,
+        // so own-sends paint without a perceptible delay.
+        let tailID = needsTailScroll ? nextTailID : nil
+        let restoreID = needsAnchorRestore ? anchorID : nil
+        let useInstant = wasFirstLoad || reduceMotion
+        Task { @MainActor in
+            await Task.yield()
+            if let tailID {
+                if useInstant {
                     var t = Transaction(); t.disablesAnimations = true
-                    withTransaction(t) { proxy.scrollTo(lastID, anchor: .bottom) }
+                    withTransaction(t) { proxy.scrollTo(tailID, anchor: .bottom) }
+                    AppLog.ui.pub("[scroll] instant → \(tailID)")
+                } else {
+                    AppLog.ui.pub("[scroll] animated → \(tailID)")
+                    withAnimation(SendAnimation.scroll) {
+                        proxy.scrollTo(tailID, anchor: .bottom)
+                    } completion: {
+                        // Corrective pass: when a date separator is inserted
+                        // alongside the new row, its height isn't in geometry
+                        // when the spring's target is resolved, so the row
+                        // lands short of the viewport bottom. Snap flush
+                        // after layout settles. No-op without a separator.
+                        var t = Transaction(); t.disablesAnimations = true
+                        withTransaction(t) { proxy.scrollTo(tailID, anchor: .bottom) }
+                    }
                 }
+                isPinnedToBottom = true
             }
-            isPinnedToBottom = true
-        }
-
-        if let anchorID, cachedRows.contains(where: { $0.id == anchorID }) {
-            needsScrollRestoreID = nil
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                proxy.scrollTo(anchorID, anchor: .top)
+            if let restoreID {
+                needsScrollRestoreID = nil
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) { proxy.scrollTo(restoreID, anchor: .top) }
             }
         }
     }
@@ -955,6 +974,15 @@ private struct RowItem: Identifiable {
     let mentionResolutions: [MentionMatch]
     var separatorDate: Date?
     var id: PersistentIdentifier { message.persistentModelID }
+}
+
+/// Equatable key for the messages-driven change detector. Holding two
+/// O(1) scalars lets `.onChange(of:)` short-circuit without walking the
+/// full `messages` array — `messages.reduce(...)` re-runs every body
+/// pass, which is ~40×/sec during scroll.
+private struct MessagesChangeKey: Equatable {
+    let count: Int
+    let lastID: Int?
 }
 
 /// Programmatic scroll request for operations outside the ScrollViewReader
