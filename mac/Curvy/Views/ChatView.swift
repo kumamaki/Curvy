@@ -46,24 +46,19 @@ struct ChatView: View {
     // jump-to-parent) route through this state. The onChange inside
     // ScrollViewReader consumes it and calls proxy.scrollTo.
     @State private var externalScroll: ExternalScrollRequest?
-    // Geometry mirror: viewport bottom is within 24pt of content bottom.
-    // Drives the jump-to-latest pill and the unread reset only.
-    @State private var isPinnedToBottom: Bool = true
-    // User intent flag. Updated at the END of a user-driven scroll
-    // gesture (`onScrollPhaseChange`, when interacting/decelerating
-    // transitions to idle): if gap > 24pt at that moment, flips TRUE;
-    // otherwise FALSE. Programmatic scrolls (.animating phase) never
-    // touch it. Explicit "back to tail" actions (send, pill tap, scene
-    // resume) also flip it FALSE directly. Inbound auto-follow gates
-    // on this — NOT on `isPinnedToBottom`, because cold-load and
-    // animated-scroll landings can leave gap > 24pt while the user
-    // perceives "at bottom".
-    @State private var userScrolledAway: Bool = false
-    // Live gap (contentSize.h - offset.y - container.h), updated from
-    // the geometry projection closure. Read at end-of-scroll-gesture
-    // to decide intent — the projection's boolean (`atBottom`) only
-    // emits when crossing the 24pt threshold, so it misses scrolls
-    // that happen entirely within the "scrolled-away" zone.
+    // Single source of truth for scroll position. Flips at end of
+    // each user-driven scroll gesture (`onScrollPhaseChange`) by
+    // reading the live gap snapshot against `tailSlackThreshold`.
+    // Programmatic scrolls (.animating phase) never touch it.
+    // Explicit "back to tail" actions (send, pill tap, scene resume)
+    // flip it false directly. Auto-follow gates on this; the pill
+    // unread counter is reset whenever it flips false.
+    @State private var isInScrollback: Bool = false
+    // Live gap (contentSize.h - offset.y - container.h), written
+    // every geometry tick from the projection closure. Read at
+    // end-of-gesture to set `isInScrollback`, since the projection's
+    // boolean output only emits on threshold transitions and would
+    // miss scrolls that stay inside the scrolled-away zone.
     @State private var currentBottomGap: CGFloat = 0
     // Flips true the first time `cachedRows` becomes non-empty. Used to
     // gate the push-up animation (the initial cold-load shouldn't
@@ -71,15 +66,16 @@ struct ChatView: View {
     // jump-to-latest pill (which would otherwise flash on cold load
     // before scroll geometry settles).
     @State private var didSeed: Bool = false
-    // Counter for the "↓ N new" pill. Incremented when a new bubble
-    // lands while the user is in scrollback. The geometry callback
-    // resets it to zero the moment the user returns to the bottom edge.
+    // Counter for the "↓ N new" pill. Incremented when a bubble
+    // lands while the user is in scrollback. Reset at every
+    // user-intent moment that says "I'm caught up": pill tap, send,
+    // gesture-end near bottom, scene resume when not in scrollback.
     @State private var unreadInScrollback: Int = 0
-    // Snapshotted on scene leaving `.active`. On resume, if true, we
-    // re-snap to the latest message (user was at the bottom and
-    // probably wants to catch up). If false, we leave their scroll
-    // position alone — they were reading old messages.
-    @State private var wasPinnedAtBackground: Bool = true
+    // Snapshotted on scene leaving `.active`. On resume, if the user
+    // was at the tail when they left, re-snap to latest. Otherwise
+    // leave their scroll position alone — they were reading older
+    // messages.
+    @State private var wasAtTailAtBackground: Bool = true
     // Drives the brief (~1s) flash on a parent message after the user
     // taps a reply chip to jump to it. Each row compares its own id
     // against this and renders a transient highlight overlay when they
@@ -110,6 +106,15 @@ struct ChatView: View {
     @State private var sendPulseTick: Int = 0
 
     private let pipeline = ImagePipeline()
+
+    /// Slack zone below which the user is considered "at the tail".
+    /// Generous on purpose: when new bubbles arrive while the user
+    /// scrolls down, the content height grows under their gesture
+    /// (image rows reflowing to final intrinsic size), so the gap
+    /// often settles 40-60pt above zero even when the user perceives
+    /// themselves at the bottom. Anything tighter than that strands
+    /// the unread pill.
+    private static let tailSlackThreshold: CGFloat = 80
 
     var body: some View {
         messageList
@@ -189,12 +194,13 @@ struct ChatView: View {
                     // Animations disabled: the user is already
                     // looking at the screen on resume, a sudden
                     // scroll would feel jarring.
-                    if wasPinnedAtBackground, let lastID = cachedRows.last?.id {
-                        userScrolledAway = false
+                    if wasAtTailAtBackground, let lastID = cachedRows.last?.id {
+                        isInScrollback = false
+                        unreadInScrollback = 0
                         externalScroll = ExternalScrollRequest(id: lastID, anchor: .bottom, animated: false)
                     }
                 } else {
-                    wasPinnedAtBackground = isPinnedToBottom
+                    wasAtTailAtBackground = !isInScrollback
                 }
             }
     }
@@ -459,20 +465,17 @@ struct ChatView: View {
         // Scroll architecture:
         //   - `.defaultScrollAnchor(.bottom)` — initial cold-load lands
         //     at the latest message.
-        //   - Auto-follow on inbound: `proxy.scrollTo(lastID, .bottom)`
-        //     dispatched from a `Task` after `Task.sleep(.milliseconds(16))`
-        //     (one display frame). The sleep is load-bearing because:
-        //       • `.scrollPosition($pos, edge: .bottom)` has confirmed
-        //         bugs on macOS 26 (Apple Forum #761014).
-        //       • `.defaultScrollAnchor(.bottom, for: .sizeChanges)` on
-        //         LazyVStack anchors to intermediate measurements during
-        //         lazy materialization, causing visible drift upward.
-        //       • `withAnimation { } completion:` has a Swift 6.2
-        //         regression where completion can fire pre-commit.
-        //       • `Task.yield()` (one runloop hop) is insufficient —
-        //         LazyVStack needs two-ish passes to measure the new
-        //         row's frame before the proxy can find it.
-        //     16ms is one display frame; deterministic enough.
+        //   - Auto-follow on tail insert: `proxy.scrollTo(lastID, .bottom)`
+        //     dispatched from a `Task` after `Task.yield()`. The yield is
+        //     needed because the new row's id isn't in LazyVStack's layout
+        //     cache yet on the same runloop tick as the data mutation, so
+        //     an inline `proxy.scrollTo` would resolve against stale
+        //     geometry and land short.
+        //   - The row mutation itself is NOT wrapped in `withAnimation` —
+        //     doing so lets SwiftUI commit an intermediate scroll offset
+        //     against LazyVStack's over-estimated transient content size,
+        //     visibly yanking the viewport upward before the explicit
+        //     scrollTo catches up (Apple Forums #685461, #741406).
         //   - `ScrollViewReader` + `proxy.scrollTo` for explicit jumps:
         //     pill tap, reply chip, scene resume, pagination restore.
         ScrollViewReader { proxy in
@@ -531,20 +534,24 @@ struct ChatView: View {
             handleScrollEdgeState(snap)
         }
         .onScrollPhaseChange { old, new in
-            // Update userScrolledAway only on end-of-user-gesture. macOS
-            // user-driven phases are `.interacting` (drag) and the
-            // post-release `.decelerating`. Programmatic scrolls go
-            // through `.animating` — explicitly excluded so our own
-            // proxy.scrollTo doesn't trip the gate. Reading the live
-            // gap from a state set inside the geometry projection
-            // closure, because the projection's boolean-only output
-            // misses scrolls that stay within the scrolled-away zone.
+            // Update `isInScrollback` and dismiss the pill at end of
+            // each user-driven gesture. macOS user-driven phases are
+            // `.interacting` (drag) and the post-release
+            // `.decelerating`; programmatic scrolls go through
+            // `.animating`, which we exclude so our own proxy.scrollTo
+            // doesn't trip the gate. Reading `currentBottomGap` here
+            // — not a derived boolean from the projection — because
+            // the projection's threshold-only diffing misses scrolls
+            // that stay inside the scrolled-away zone.
             let endedUserScroll = (old == .interacting || old == .decelerating) && new == .idle
             guard endedUserScroll else { return }
-            let nowAway = currentBottomGap > 24
-            if userScrolledAway != nowAway {
-                AppLog.ui.pub("[intent] \(userScrolledAway) → \(nowAway) (gap=\(Int(currentBottomGap))pt)")
-                userScrolledAway = nowAway
+            let nowInScrollback = currentBottomGap > Self.tailSlackThreshold
+            if isInScrollback != nowInScrollback {
+                AppLog.ui.pub("[intent] \(isInScrollback) → \(nowInScrollback) (gap=\(Int(currentBottomGap))pt)")
+                isInScrollback = nowInScrollback
+            }
+            if !nowInScrollback, unreadInScrollback != 0 {
+                unreadInScrollback = 0
             }
         }
         .task(id: highlightedID) { await clearHighlightAfterDelay() }
@@ -575,7 +582,10 @@ struct ChatView: View {
     /// expression inline confuses the type-checker on the
     /// already-long modifier chain.
     private var pillVisible: Bool {
-        !isPinnedToBottom && unreadInScrollback > 0
+        // Single clause: unread can only be > 0 while the user is
+        // away (we control all increment/reset sites), so the counter
+        // alone is sufficient. No need to AND with a geometry signal.
+        unreadInScrollback > 0
     }
 
     @ViewBuilder
@@ -602,18 +612,14 @@ struct ChatView: View {
         }
     }
 
-    /// Geometry → `ScrollEdgeState` projection. 24pt slack absorbs
-    /// momentum-scroll undershoot and a few pixels of inertial give
-    /// without making the pill linger far above the actual bottom.
-    /// The 100pt near-top threshold triggers history pagination.
+    /// Geometry → near-top projection. As a side effect, mirrors the
+    /// live bottom gap into `currentBottomGap` so end-of-gesture can
+    /// read it without re-projecting. The 100pt near-top threshold
+    /// triggers history pagination.
     private func scrollEdgeState(_ geometry: ScrollGeometry) -> ScrollEdgeState {
-        let gap = geometry.contentSize.height
+        currentBottomGap = geometry.contentSize.height
             - (geometry.contentOffset.y + geometry.containerSize.height)
-        currentBottomGap = gap
-        return ScrollEdgeState(
-            atBottom: gap <= 24,
-            nearTop: geometry.contentOffset.y < 100
-        )
+        return ScrollEdgeState(nearTop: geometry.contentOffset.y < 100)
     }
 
     /// Single entry point for every messages-driven scroll. Phases:
@@ -632,10 +638,12 @@ struct ChatView: View {
     ///   4. After history pagination: `proxy.scrollTo(anchorID, anchor: .top)`
     ///      to restore the user's reading position above the prepend.
     ///
-    /// `isPinnedToBottom` is set eagerly after scrollTo; the next
-    /// geometry tick corrects us if we somehow didn't land. No fake
-    /// completion handler, no `isProgrammaticallyScrolling` flag —
-    /// pin state is observed, not declared.
+    /// Auto-follow gates on `isInScrollback` (sticky user intent),
+    /// not geometry. The end-of-gesture handler in
+    /// `.onScrollPhaseChange` is the only writer outside of
+    /// imperative entry points (tap, send, scene resume) — so a
+    /// landing that overshoots by a few pixels can't masquerade as
+    /// scrollback intent.
     @MainActor
     private func handleMessagesChange(proxy: ScrollViewProxy) {
         let interval = AppLog.signposter.beginInterval("messages.change")
@@ -649,24 +657,22 @@ struct ChatView: View {
             && nextTailID != nil
             && previousTailID != nextTailID
         // Auto-follow decision: user intent (sticky), not geometry.
-        // `userScrolledAway` flips true only when the user actively
+        // `isInScrollback` flips true only when the user actively
         // scrolls up via gesture. Cold-load landings, programmatic
         // scrolls, and animated content shifts don't touch it — they
         // can leave gap > 24pt without meaning "user is in scrollback."
-        let shouldFollow = !userScrolledAway
+        let shouldFollow = !isInScrollback
 
-        AppLog.ui.pub("[rows] rebuild prev=\(cachedRows.count) next=\(nextRows.count) didSeed=\(didSeed) isTailInsert=\(isTailInsert) userScrolledAway=\(userScrolledAway) shouldFollow=\(shouldFollow)")
+        AppLog.ui.pub("[rows] rebuild prev=\(cachedRows.count) next=\(nextRows.count) didSeed=\(didSeed) isTailInsert=\(isTailInsert) isInScrollback=\(isInScrollback) shouldFollow=\(shouldFollow)")
 
         let mutateInterval = AppLog.signposter.beginInterval("rows.mutate", "n=\(nextRows.count) tailInsert=\(isTailInsert)")
-        if isTailInsert, !reduceMotion {
-            withAnimation(SendAnimation.pushUp) {
-                cachedRows = nextRows
-            }
-            if !shouldFollow {
-                unreadInScrollback += 1
-            }
-        } else {
-            cachedRows = nextRows
+        // No `withAnimation` wrapper: doing so lets SwiftUI commit an
+        // intermediate scroll offset against LazyVStack's over-estimated
+        // transient content size on tail insert, visibly yanking the
+        // viewport upward before the explicit scrollTo can catch up.
+        cachedRows = nextRows
+        if isTailInsert, !shouldFollow {
+            unreadInScrollback += 1
         }
         cachedKnownSenders = knownSenders
         AppLog.signposter.endInterval("rows.mutate", mutateInterval)
@@ -679,7 +685,7 @@ struct ChatView: View {
         // why this path exists and why the 16ms wait is load-bearing.
         if isTailInsert, shouldFollow, let lastID = nextTailID {
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(16))
+                await Task.yield()
                 AppLog.ui.pub("[follow] proxy.scrollTo → \(lastID)")
                 withAnimation(SendAnimation.scroll) {
                     proxy.scrollTo(lastID, anchor: .bottom)
@@ -701,31 +707,22 @@ struct ChatView: View {
         }
     }
 
-    /// Geometry tick → `isPinnedToBottom` mirror + `followTail` flip
-    /// Two jobs: (1) mirror geometry into `isPinnedToBottom` for the pill
-    /// + unread reset, (2) fire history pagination near the top.
-    /// Intent (userScrolledAway) is updated from `.onScrollPhaseChange`
-    /// at end-of-gesture, not here — projection thresholds miss scrolls
-    /// that happen entirely within the "scrolled-away" zone.
+    /// Geometry tick → history pagination trigger. Scroll position
+    /// (`isInScrollback`) and the unread reset are driven from
+    /// `.onScrollPhaseChange` instead — projection thresholds miss
+    /// scrolls that happen entirely within the scrolled-away zone,
+    /// which produces a stranded pill.
     private func handleScrollEdgeState(_ snap: ScrollEdgeState) {
-        if isPinnedToBottom != snap.atBottom {
-            isPinnedToBottom = snap.atBottom
-        }
-        if snap.atBottom, unreadInScrollback != 0 {
-            unreadInScrollback = 0
-        }
-        // Trigger history load when the user scrolls near the top.
         // `needsScrollRestoreID == nil` prevents double-firing while the
         // previous load is still in flight (restore clears it post-prepend).
-        if didSeed,
-           snap.nearTop,
-           poller.hasOlderMessages,
-           !poller.isLoadingOlderMessages,
-           needsScrollRestoreID == nil,
-           let anchorID = cachedRows.first?.id {
-            needsScrollRestoreID = anchorID
-            Task { await poller.loadOlderMessages() }
-        }
+        guard didSeed,
+              snap.nearTop,
+              poller.hasOlderMessages,
+              !poller.isLoadingOlderMessages,
+              needsScrollRestoreID == nil,
+              let anchorID = cachedRows.first?.id else { return }
+        needsScrollRestoreID = anchorID
+        Task { await poller.loadOlderMessages() }
     }
 
     /// Auto-clear the reply-chip-jump highlight ~1s after it lands.
@@ -743,12 +740,13 @@ struct ChatView: View {
     }
 
     /// Pill-tap action. Jump to the latest bubble with an animated
-    /// scroll. Geometry callback observes the resulting `atBottom`
-    /// and resets `unreadInScrollback` to zero, which dismisses the
-    /// pill via the `pillVisible` predicate.
+    /// scroll and dismiss the pill imperatively — we don't wait for
+    /// the animated scroll to cross the 24pt threshold, since image
+    /// rows reflowing during the scroll can leave it landing short.
     private func jumpToLatest() {
         guard let lastID = cachedRows.last?.id else { return }
-        userScrolledAway = false
+        isInScrollback = false
+        unreadInScrollback = 0
         externalScroll = ExternalScrollRequest(id: lastID, anchor: .bottom, animated: !reduceMotion)
     }
 
@@ -782,13 +780,15 @@ struct ChatView: View {
         // Clear scrollback intent so the optimistic row that lands
         // microseconds from now (and every reply that follows it)
         // auto-follows — even if the user was reading scrollback.
-        userScrolledAway = false
+        // Also clear unread so any pending pill exits immediately.
+        isInScrollback = false
+        unreadInScrollback = 0
 
         // Visual ack of the send tap. Composer reads `sendPulseTick`
         // and replays a tinted-circle scale+fade behind the send glyph.
         // Cheap, view-local, doesn't touch SwiftData or the row list.
         sendPulseTick &+= 1
-        AppLog.ui.pub("[send] tap → userScrolledAway=false pulseTick=\(sendPulseTick) rows=\(cachedRows.count)")
+        AppLog.ui.pub("[send] tap → isInScrollback=false pulseTick=\(sendPulseTick) rows=\(cachedRows.count)")
 
         // Synchronous optimistic insert for the TEXT path. Hits
         // SwiftData on the same runloop tick as the tap, so the
@@ -1031,12 +1031,12 @@ private struct ExternalScrollRequest: Equatable {
     let animated: Bool
 }
 
-/// Two thresholds derived from one geometry tick:
-///   - `atBottom`  — within 24pt of bottom; gates auto-follow,
-///                   pin state, and unread reset
-///   - `nearTop`   — within 100pt of top; triggers history load
+/// Threshold derived from one geometry tick: within 100pt of the
+/// top of the content. Triggers history pagination via
+/// `handleScrollEdgeState`. (The bottom-edge signal lives in
+/// `currentBottomGap`, read at end-of-gesture rather than projected
+/// through this struct — see `scrollEdgeState`.)
 private struct ScrollEdgeState: Equatable {
-    let atBottom: Bool
     let nearTop: Bool
 }
 
@@ -1076,44 +1076,25 @@ private struct JumpToLatestPill: View {
     let count: Int
     let action: () -> Void
 
-    @State private var hovering = false
-
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(Color.curvyBrand.opacity(0.18))
-                    Image(systemName: "chevron.down")
-                        .font(.footnote.weight(.bold))
-                        .foregroundStyle(Color.curvyBrand)
-                }
-                .frame(width: 22, height: 22)
-
-                HStack(spacing: 4) {
-                    Text("\(count)")
-                        .font(.subheadline.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(.primary)
-                    Text(count == 1 ? "new message" : "new messages")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .imageScale(.medium)
+                Text("\(count) \(count == 1 ? "new message" : "new messages")")
+                    .font(.subheadline)
+                    .fontWeight(.light)
+                    .monospacedDigit()
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 14)
-            .padding(.vertical, 8)
-            .glassyBackground(in: .capsule)
-            .shadow(
-                color: .black.opacity(hovering ? 0.20 : 0.12),
-                radius: hovering ? 12 : 6,
-                y: hovering ? 4 : 2
-            )
-            .scaleEffect(hovering ? 1.02 : 1.0)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(Color.accentColor, in: .capsule)
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            .shadow(color: Color.accentColor.opacity(0.25), radius: 4, y: 1)
+            .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.15), value: hovering)
     }
 }
 
