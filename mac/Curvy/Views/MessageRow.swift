@@ -78,13 +78,12 @@ struct MessageRow: View {
     @State private var jumboOffset: CGFloat = 0
     /// Per-row outgoing-bubble entrance. Flips false → true on
     /// `.onAppear` if the row is a fresh own-send (`sentAt` within
-    /// 2s). While false the bubble renders at scale 0.7 / opacity 0
-    /// anchored bottom-trailing; the onAppear runs `withAnimation`
-    /// with a delayed spring so the visual change starts after the
-    /// viewport's scroll-up settles. Per-row state is more reliable
-    /// than `.transition(...).animation(...)` overrides — that path
-    /// is known fragile across SwiftUI versions when the parent
-    /// drives a wrapping withAnimation on the cachedRows mutation.
+    /// 2s). While false the bubble renders offset 12pt below its
+    /// final position; the onAppear runs `withAnimation` immediately
+    /// (no delay) so the slide rides *with* the scroll spring. Per-
+    /// row state is more reliable than `.transition(...).animation(...)`
+    /// overrides — that path is known fragile across SwiftUI versions
+    /// when the parent drives a wrapping withAnimation on cachedRows.
     @State private var entranceSettled: Bool = false
 
     private let bubbleCorner: CGFloat = CurvyRadius.bubble
@@ -129,8 +128,7 @@ struct MessageRow: View {
             .onHover { hovering in
                 isHovered = hovering
             }
-            .scaleEffect(entranceScale, anchor: .bottomTrailing)
-            .opacity(entranceOpacity)
+            .offset(y: entranceOffsetY)
             .onAppear { playEntranceIfFresh() }
             .transition(insertionTransition)
         }
@@ -146,16 +144,11 @@ struct MessageRow: View {
     // Short-circuit on `entranceSettled` first so once a row has
     // settled (every visible row after first appear), we skip the
     // `Date.timeIntervalSinceNow` computation that `isEntranceCandidate`
-    // performs. Otherwise each body re-eval would do two date diffs
+    // performs. Otherwise each body re-eval would do a date diff
     // per row — multiplied by 200 rows that's noticeable during scroll.
-    private var entranceScale: CGFloat {
-        if entranceSettled { return 1.0 }
-        return isEntranceCandidate ? 0.7 : 1.0
-    }
-
-    private var entranceOpacity: Double {
-        if entranceSettled { return 1.0 }
-        return isEntranceCandidate ? 0.0 : 1.0
+    private var entranceOffsetY: CGFloat {
+        if entranceSettled { return 0 }
+        return isEntranceCandidate ? SendAnimation.entranceOffset : 0
     }
 
     private func playEntranceIfFresh() {
@@ -164,11 +157,7 @@ struct MessageRow: View {
             return
         }
         AppLog.ui.pub("[entrance] play msg=\(message.id)")
-        // Delay so the entrance plays *after* the viewport snap
-        // finishes — otherwise the bubble animates while still
-        // offscreen behind the composer's safe-area inset and the
-        // user sees nothing.
-        withAnimation(SendAnimation.entrance.delay(SendAnimation.entranceDelay)) {
+        withAnimation(SendAnimation.entrance) {
             entranceSettled = true
         }
     }
