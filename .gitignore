@@ -35,3 +35,8 @@ DerivedData/
 
 # Instruments trace data + local DuckDB exports — large, gitignored.
 .traces/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
