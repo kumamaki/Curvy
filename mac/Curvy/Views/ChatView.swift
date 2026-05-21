@@ -466,16 +466,23 @@ struct ChatView: View {
         //   - `.defaultScrollAnchor(.bottom)` — initial cold-load lands
         //     at the latest message.
         //   - Auto-follow on tail insert: `proxy.scrollTo(lastID, .bottom)`
-        //     dispatched from a `Task` after `Task.yield()`. The yield is
-        //     needed because the new row's id isn't in LazyVStack's layout
-        //     cache yet on the same runloop tick as the data mutation, so
-        //     an inline `proxy.scrollTo` would resolve against stale
-        //     geometry and land short.
+        //     dispatched from a `Task` after `Task.sleep(.milliseconds(16))`.
+        //     The wait is needed because `proxy.scrollTo` snapshots the
+        //     layout cache at call time, and LazyVStack hasn't yet
+        //     materialized the new tail row on the same handler tick as
+        //     the data mutation — synchronous calls land against stale
+        //     geometry and the row never reaches the viewport. We use
+        //     sleep (not yield) because sleep is wall-clock and immune
+        //     to main-thread load; yield wake grew from ~25ms to ~440ms
+        //     across rapid sends, producing visible scroll lag. Inverted
+        //     ScrollView was the proposed structural fix (see Curvy-0z4)
+        //     but doesn't fit macOS chrome — see in-house-swift's
+        //     `lists-and-scroll.md` "Inverted ScrollView" entry.
         //   - The row mutation itself is NOT wrapped in `withAnimation` —
         //     doing so lets SwiftUI commit an intermediate scroll offset
         //     against LazyVStack's over-estimated transient content size,
-        //     visibly yanking the viewport upward before the explicit
-        //     scrollTo catches up (Apple Forums #685461, #741406).
+        //     visibly yanking the viewport upward (Apple Forums #685461,
+        //     #741406).
         //   - `ScrollViewReader` + `proxy.scrollTo` for explicit jumps:
         //     pill tap, reply chip, scene resume, pagination restore.
         ScrollViewReader { proxy in
@@ -681,11 +688,12 @@ struct ChatView: View {
             didSeed = true
         }
 
-        // Auto-follow inbound + own-send. See the messageList comment for
-        // why this path exists and why the 16ms wait is load-bearing.
+        // Auto-follow inbound + own-send. See the messageList comment
+        // for why this path exists and why the 16ms wait is load-bearing
+        // (and why sleep > yield here).
         if isTailInsert, shouldFollow, let lastID = nextTailID {
             Task { @MainActor in
-                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(16))
                 AppLog.ui.pub("[follow] proxy.scrollTo → \(lastID)")
                 withAnimation(SendAnimation.scroll) {
                     proxy.scrollTo(lastID, anchor: .bottom)

@@ -153,9 +153,12 @@ fresh generate.
 ### Swift (`mac/`)
 
 - Swift 6, **strict concurrency complete.** Don't downgrade.
-- macOS 26 deployment target. Use new APIs freely. **Skip `#available`
-  gating for macOS 26+ APIs** — there's no older floor to fall back to,
-  so the gates are noise.
+- **Deployment target is macOS 15.0** (see `mac/project.yml`). Build
+  toolchain is Xcode 26 + macOS 26 SDK, but the app must run on
+  macOS 15. **macOS 26-only APIs require `#available(macOS 26, *)`
+  gating** with a sensible fallback. See `Views/Support/GlassFallback.swift`
+  for the helper pattern (`softScrollEdges`, `adaptiveGlassProminent`,
+  `invertedSoftScrollEdges`).
 - `@Observable` + `@State` over `ObservableObject` + `@StateObject`.
 - `@MainActor` on stores; mark `@ObservationIgnored` on any property
   wrapper inside an `@Observable` class.
@@ -286,11 +289,12 @@ the issue is missing — run the command above.
 SDKs/MacOSX.sdk/System/Library/Frameworks/SwiftUICore.framework/\
 Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface
   ```
-- **`#available` gating is noise when macOS 26 is the deployment
-  target.** Every macOS 26+ API is available unconditionally — adding
-  `if #available(macOS 26, *)` produces a guard that always passes plus
-  a fallback branch that's dead code. Skip it. The skill's reference
-  text suggests gating; ignore that for *this* project specifically.
+- **`#available(macOS 26, *)` gating IS required** because deployment
+  target is 15.0 (see `mac/project.yml`). Earlier versions of this
+  CLAUDE.md claimed otherwise — it was wrong. The gate is real: the
+  app must launch on macOS 15. See `GlassFallback.swift` for the
+  helper pattern (group the gate inside a small wrapper so call sites
+  stay clean).
 - **OAuth Device Flow was wrong for a 4-person closed group.** I
   initially built it because it's the "professional" pattern. The user
   pushed back: "why would we need a sign-in with github?" — correctly.
