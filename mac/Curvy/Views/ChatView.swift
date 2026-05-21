@@ -116,6 +116,19 @@ struct ChatView: View {
     /// the unread pill.
     private static let tailSlackThreshold: CGFloat = 80
 
+    /// Async wait of approximately one display frame on the active
+    /// screen. Used as a pacing primitive between mutating `cachedRows`
+    /// and `proxy.scrollTo` — LazyVStack needs one layout pass to put
+    /// the new tail row into its geometry cache, and `proxy.scrollTo`
+    /// snapshots that cache at call time. Reading `maximumFramesPerSecond`
+    /// scales with ProMotion / external 120Hz displays (~8ms there)
+    /// rather than the universal 16ms convention which assumes 60Hz.
+    @MainActor
+    private static func sleepOneFrame() async {
+        let fps = NSScreen.main?.maximumFramesPerSecond ?? 60
+        try? await Task.sleep(for: .nanoseconds(1_000_000_000 / fps))
+    }
+
     var body: some View {
         messageList
             // 16pt of breathing room between the last scrollable row
@@ -466,18 +479,21 @@ struct ChatView: View {
         //   - `.defaultScrollAnchor(.bottom)` — initial cold-load lands
         //     at the latest message.
         //   - Auto-follow on tail insert: `proxy.scrollTo(lastID, .bottom)`
-        //     dispatched from a `Task` after `Task.sleep(.milliseconds(16))`.
-        //     The wait is needed because `proxy.scrollTo` snapshots the
-        //     layout cache at call time, and LazyVStack hasn't yet
-        //     materialized the new tail row on the same handler tick as
-        //     the data mutation — synchronous calls land against stale
-        //     geometry and the row never reaches the viewport. We use
-        //     sleep (not yield) because sleep is wall-clock and immune
-        //     to main-thread load; yield wake grew from ~25ms to ~440ms
-        //     across rapid sends, producing visible scroll lag. Inverted
-        //     ScrollView was the proposed structural fix (see Curvy-0z4)
-        //     but doesn't fit macOS chrome — see in-house-swift's
-        //     `lists-and-scroll.md` "Inverted ScrollView" entry.
+        //     dispatched from a `Task` after `Self.sleepOneFrame()` (one
+        //     display frame derived from the active screen's
+        //     `maximumFramesPerSecond` — ~16ms on 60Hz, ~8ms on
+        //     ProMotion). The wait is needed because `proxy.scrollTo`
+        //     snapshots the layout cache at call time, and LazyVStack
+        //     hasn't yet materialized the new tail row on the same
+        //     handler tick as the data mutation — synchronous calls land
+        //     against stale geometry and the row never reaches the
+        //     viewport. We use sleep (not `Task.yield`) because sleep is
+        //     wall-clock and immune to main-thread load; yield wake grew
+        //     from ~25ms to ~440ms across rapid sends, producing visible
+        //     scroll lag. Inverted ScrollView was the proposed structural
+        //     fix (see Curvy-0z4) but doesn't fit macOS chrome — see
+        //     in-house-swift's `lists-and-scroll.md` "Inverted ScrollView"
+        //     entry.
         //   - The row mutation itself is NOT wrapped in `withAnimation` —
         //     doing so lets SwiftUI commit an intermediate scroll offset
         //     against LazyVStack's over-estimated transient content size,
@@ -689,11 +705,11 @@ struct ChatView: View {
         }
 
         // Auto-follow inbound + own-send. See the messageList comment
-        // for why this path exists and why the 16ms wait is load-bearing
-        // (and why sleep > yield here).
+        // for why this path exists and why the one-frame wait is
+        // load-bearing (and why sleep > yield here).
         if isTailInsert, shouldFollow, let lastID = nextTailID {
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(16))
+                await Self.sleepOneFrame()
                 AppLog.ui.pub("[follow] proxy.scrollTo → \(lastID)")
                 withAnimation(SendAnimation.scroll) {
                     proxy.scrollTo(lastID, anchor: .bottom)
@@ -708,7 +724,7 @@ struct ChatView: View {
         if let restoreID = anchorID, cachedRows.contains(where: { $0.id == restoreID }) {
             needsScrollRestoreID = nil
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(16))
+                await Self.sleepOneFrame()
                 var t = Transaction(); t.disablesAnimations = true
                 withTransaction(t) { proxy.scrollTo(restoreID, anchor: .top) }
             }
