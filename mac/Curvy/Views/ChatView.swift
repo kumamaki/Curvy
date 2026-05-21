@@ -90,6 +90,12 @@ struct ChatView: View {
     // Change` scrolls back to this row so the user's reading position
     // stays stable.
     @State private var needsScrollRestoreID: PersistentIdentifier?
+    // Armed in `handleMessagesChange` when a tail insert wants
+    // auto-follow; fired by `onScrollGeometryChange` once
+    // `contentSize.height` grows (= LazyVStack put the new row in its
+    // layout cache). Replaces a Task.sleep-based pacing primitive that
+    // starved when the entrance spring kept the main actor busy.
+    @State private var pendingFollowID: PersistentIdentifier?
 
     /// Shared namespace for the reaction "stick" animation. Picker
     /// emojis publish a matched-geometry source keyed by
@@ -478,22 +484,18 @@ struct ChatView: View {
         // Scroll architecture:
         //   - `.defaultScrollAnchor(.bottom)` — initial cold-load lands
         //     at the latest message.
-        //   - Auto-follow on tail insert: `proxy.scrollTo(lastID, .bottom)`
-        //     dispatched from a `Task` after `Self.sleepOneFrame()` (one
-        //     display frame derived from the active screen's
-        //     `maximumFramesPerSecond` — ~16ms on 60Hz, ~8ms on
-        //     ProMotion). The wait is needed because `proxy.scrollTo`
-        //     snapshots the layout cache at call time, and LazyVStack
-        //     hasn't yet materialized the new tail row on the same
-        //     handler tick as the data mutation — synchronous calls land
-        //     against stale geometry and the row never reaches the
-        //     viewport. We use sleep (not `Task.yield`) because sleep is
-        //     wall-clock and immune to main-thread load; yield wake grew
-        //     from ~25ms to ~440ms across rapid sends, producing visible
-        //     scroll lag. Inverted ScrollView was the proposed structural
-        //     fix (see Curvy-0z4) but doesn't fit macOS chrome — see
-        //     in-house-swift's `lists-and-scroll.md` "Inverted ScrollView"
-        //     entry.
+        //   - Auto-follow on tail insert: arm `pendingFollowID` in
+        //     `handleMessagesChange`, then fire `proxy.scrollTo(id, .bottom)`
+        //     from the secondary `.onScrollGeometryChange` watching
+        //     `contentSize.height`. That projection ticks the moment
+        //     LazyVStack puts the new tail row in its layout cache — no
+        //     time-based wait, immune to main-actor contention with the
+        //     entrance spring. (Earlier iterations used `Task.yield`,
+        //     then `Task.sleep(16ms)`; both starved behind the entrance
+        //     spring's transaction and produced visible scroll lag.
+        //     Inverted ScrollView was also proposed — see Curvy-0z4
+        //     and in-house-swift's `lists-and-scroll.md` "Inverted
+        //     ScrollView" entry for why it doesn't fit macOS chrome.)
         //   - The row mutation itself is NOT wrapped in `withAnimation` —
         //     doing so lets SwiftUI commit an intermediate scroll offset
         //     against LazyVStack's over-estimated transient content size,
@@ -555,6 +557,21 @@ struct ChatView: View {
             scrollEdgeState(geometry)
         } action: { _, snap in
             handleScrollEdgeState(snap)
+        }
+        // Event-driven auto-follow: fires `proxy.scrollTo` the moment
+        // LazyVStack's contentSize reflects the new tail row in its
+        // layout cache. Action only runs on actual height deltas, so
+        // ordinary scroll gestures don't trip it. The pendingFollowID
+        // gate ensures we only react to deltas we caused.
+        .onScrollGeometryChange(for: CGFloat.self) { geom in
+            geom.contentSize.height
+        } action: { old, new in
+            guard let id = pendingFollowID, new > old else { return }
+            pendingFollowID = nil
+            AppLog.ui.pub("[follow] proxy.scrollTo → \(id)")
+            withAnimation(SendAnimation.scroll) {
+                proxy.scrollTo(id, anchor: .bottom)
+            }
         }
         .onScrollPhaseChange { old, new in
             // Update `isInScrollback` and dismiss the pill at end of
@@ -647,18 +664,12 @@ struct ChatView: View {
 
     /// Single entry point for every messages-driven scroll. Phases:
     ///
-    ///   1. Rebuild `cachedRows` from `messages`. Wrap the mutation in
-    ///      `withAnimation(.pushUp)` when a new tail row appeared, so
-    ///      older rows visibly shift upward.
-    ///   2. `await Task.yield()` — yields one runloop tick so SwiftUI's
-    ///      layout pass commits the new row before the scroll resolves.
-    ///      Without this, `proxy.scrollTo` targets stale geometry and
-    ///      lands short. Not a magic-number delay; a runloop boundary.
-    ///   3. If this is the cold-load seed, an own send, or an incoming
-    ///      bubble while pinned: `proxy.scrollTo(lastID, anchor: .bottom)`.
-    ///      Cold-load path disables animations so the user never sees
-    ///      the snap; send/follow path animates with `SendAnimation.scroll`.
-    ///   4. After history pagination: `proxy.scrollTo(anchorID, anchor: .top)`
+    ///   1. Rebuild `cachedRows` from `messages` (no `withAnimation` —
+    ///      see messageList comment for why).
+    ///   2. Tail insert + not in scrollback: arm `pendingFollowID`.
+    ///      The secondary `onScrollGeometryChange` fires
+    ///      `proxy.scrollTo(.bottom)` when contentSize grows.
+    ///   3. After history pagination: `proxy.scrollTo(anchorID, anchor: .top)`
     ///      to restore the user's reading position above the prepend.
     ///
     /// Auto-follow gates on `isInScrollback` (sticky user intent),
@@ -704,17 +715,12 @@ struct ChatView: View {
             didSeed = true
         }
 
-        // Auto-follow inbound + own-send. See the messageList comment
-        // for why this path exists and why the one-frame wait is
-        // load-bearing (and why sleep > yield here).
+        // Auto-follow inbound + own-send. Arm pendingFollowID and let
+        // the contentSize geometry change fire the scroll once
+        // LazyVStack puts the new row in its layout cache. Event-driven
+        // — no main-actor sleep that starves behind the entrance spring.
         if isTailInsert, shouldFollow, let lastID = nextTailID {
-            Task { @MainActor in
-                await Self.sleepOneFrame()
-                AppLog.ui.pub("[follow] proxy.scrollTo → \(lastID)")
-                withAnimation(SendAnimation.scroll) {
-                    proxy.scrollTo(lastID, anchor: .bottom)
-                }
-            }
+            pendingFollowID = lastID
         }
 
         // Pagination restore: we just prepended older rows; the user
