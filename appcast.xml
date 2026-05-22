@@ -7,6 +7,15 @@
         <language>en</language>
         <!-- Entries are prepended here by scripts/update-appcast.sh on each release. -->
         <item>
+            <title>1.4.0</title>
+            <pubDate>Fri, 22 May 2026 19:40:32 +0000</pubDate>
+            <link>https://github.com/kumamaki/Curvy</link>
+            <sparkle:version>1.4.0</sparkle:version>
+            <sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/kumamaki/Curvy/releases/download/v1.4.0/Curvy-1.4.0.dmg" length="5044192" type="application/octet-stream" sparkle:edSignature="Vc2+Fjr7aTdvHAsO8JN49BOSi6zpxkFyVkVEwF5zyu04Z2GhVh9Wj29DVd+kByqcSw7bYTDqQn3peh7BHzfCCw=="/>
+        </item>
+        <item>
             <title>1.3.8</title>
             <pubDate>Tue, 19 May 2026 20:27:45 +0000</pubDate>
             <link>https://github.com/kumamaki/Curvy</link>
@@ -41,15 +50,6 @@
             <sparkle:shortVersionString>1.3.5</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/kumamaki/Curvy/releases/download/v1.3.5/Curvy-1.3.5.dmg" length="4387135" type="application/octet-stream" sparkle:edSignature="yXYlwljI9BxqdGj99w/t5B/FlYVkVgNxr/IWCOGvgKcDek9XbIjuKprn8bBz3OysJLOiomxFTGCJP2r22TmUDA=="/>
-        </item>
-        <item>
-            <title>1.3.4</title>
-            <pubDate>Fri, 15 May 2026 15:25:05 +0000</pubDate>
-            <link>https://github.com/kumamaki/Curvy</link>
-            <sparkle:version>1.3.4</sparkle:version>
-            <sparkle:shortVersionString>1.3.4</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/kumamaki/Curvy/releases/download/v1.3.4/Curvy-1.3.4.dmg" length="4419900" type="application/octet-stream" sparkle:edSignature="IshcgzRYTf8dxMF4AJRfXtjqISQ1z/MdqkO+Fp1E0dMPuKoguIx965iNLcW3FxL/2WWe4UFwMEozTXkit7unCA=="/>
         </item>
         <item>
             <title>1.2.5</title>
