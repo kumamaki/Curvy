@@ -42,16 +42,33 @@ struct MessageRow: View {
     /// iMessage's grouping affordance where mid-group bubbles are
     /// fully round and anonymous.
     let isLastInGroup: Bool
+    /// True when this row was added AFTER cold-seeding the chat —
+    /// i.e. it landed via a real send/poll insert, not as part of the
+    /// initial snapshot. Computed in the parent against a
+    /// `coldSeedAt` stamp so a friend's <2s-old message that was
+    /// already in the room when we opened it still skips the
+    /// entrance. Without this gate, cold-load tail rows are
+    /// candidates but never receive a `shouldPlayEntrance` flip
+    /// (parent doesn't arm `entranceTriggerID` for cold seed) and
+    /// stay stuck in the offset/transparent pre-state — invisible.
+    let isFreshInsert: Bool
     /// Computed in the parent: true when this row is the freshly-
     /// inserted bubble for the current follow-scroll. The row plays
     /// its entrance on the `onChange` of this — synchronizes the
     /// bubble spring with the viewport scroll so both motions land
-    /// together. We compute the id match in the parent (instead of
-    /// passing the trigger id and matching here) because SwiftUI
-    /// doesn't reliably re-evaluate a row's `onChange(of: PersistentIdentifier?)`
-    /// when the parent's @State changes — the propagation waits for
-    /// an unrelated rebuild ~800ms later. A `Bool` prop computed in
-    /// the parent's body sidesteps that.
+    /// together. Applies to both outgoing sends and inbound arrivals.
+    ///
+    /// We compute the id match in the parent (instead of passing the
+    /// trigger id and matching here) because SwiftUI doesn't reliably
+    /// re-evaluate a row's `onChange(of: PersistentIdentifier?)` when
+    /// the parent's `@State` changes — the propagation waits for an
+    /// unrelated rebuild ~800ms later. A `Bool` prop computed in the
+    /// parent's body sidesteps that.
+    ///
+    /// `shouldPlayEntrance` is part of the `.equatable()` `==` check
+    /// below — leaving it out would let SwiftUI short-circuit the body
+    /// when the flag flips, and the `.onChange` would never see the
+    /// new value.
     let shouldPlayEntrance: Bool
     let onReply: (CachedMessage) -> Void
     let onCopy: () -> Void
@@ -88,14 +105,16 @@ struct MessageRow: View {
     @State private var jumboScale: CGFloat = 1.0
     @State private var jumboRotation: Double = 0
     @State private var jumboOffset: CGFloat = 0
-    /// Per-row outgoing-bubble entrance. Flips false → true on
-    /// `.onAppear` if the row is a fresh own-send (`sentAt` within
-    /// 2s). While false the bubble renders offset 12pt below its
-    /// final position; the onAppear runs `withAnimation` immediately
-    /// (no delay) so the slide rides *with* the scroll spring. Per-
-    /// row state is more reliable than `.transition(...).animation(...)`
-    /// overrides — that path is known fragile across SwiftUI versions
-    /// when the parent drives a wrapping withAnimation on cachedRows.
+    /// Per-row bubble entrance. Flips false → true under
+    /// `withAnimation(SendAnimation.entrance)` when `shouldPlayEntrance`
+    /// goes true. While false the bubble renders at the entrance
+    /// start state (offset down + scaled down + transparent). We drive
+    /// this from a per-row `@State` rather than `.transition(...)` on
+    /// the row insert because the data mutation in
+    /// `ChatView.handleMessagesChange` is deliberately NOT wrapped in
+    /// `withAnimation` — doing so re-opens the LazyVStack viewport-yank
+    /// trap (Apple Forums #685461, #741406), and `.transition` requires
+    /// animation context on the mutation to fire at all.
     @State private var entranceSettled: Bool = false
 
     private let bubbleCorner: CGFloat = CurvyRadius.bubble
@@ -114,7 +133,6 @@ struct MessageRow: View {
             weirdBubble
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 4)
-                .transition(weirdInsertionTransition)
         } else {
             HStack(spacing: 0) {
                 if isMine { Spacer(minLength: 60) }
@@ -141,10 +159,9 @@ struct MessageRow: View {
                 isHovered = hovering
             }
             // Order matters: scale anchor first (anchor only meaningful
-            // while scale != 1), then opacity, then offset. Outgoing
-            // bubbles anchor at .bottomTrailing so the bubble grows
-            // *from* the send button corner — iMessage's spatial cue.
-            // Incoming candidates (none today) would mirror to .bottomLeading.
+            // while scale != 1), then opacity, then offset. Anchor flips
+            // by sender side so the bubble grows *from* its own corner of
+            // the row — iMessage's spatial cue for "who sent this."
             .scaleEffect(entranceScale, anchor: isMine ? .bottomTrailing : .bottomLeading)
             .opacity(entranceOpacity)
             .offset(y: entranceOffsetY)
@@ -164,15 +181,22 @@ struct MessageRow: View {
                     playEntranceIfFresh()
                 }
             }
-            .transition(insertionTransition)
         }
     }
 
-    /// True for an outgoing bubble within 2s of `sentAt` that hasn't
-    /// yet played its entrance. Historical rows (cold load, older-page
-    /// fetches) skip the animation entirely.
+    /// True for any bubble inserted after cold-seed that hasn't yet
+    /// played its entrance. Historical rows (cold load, older-page
+    /// fetches) skip the animation entirely — `isFreshInsert` is the
+    /// authoritative signal, not a wall-clock age check, since a
+    /// cold-load can include very young messages that nonetheless
+    /// shouldn't pop. Jumbo-emoji inbound rows opt out because they
+    /// run their own four-stage pop in `triggerJumboPopIfFresh` and
+    /// would otherwise stack two animations on the same axes.
     private var isEntranceCandidate: Bool {
-        isMine && !reduceMotion && abs(message.sentAt.timeIntervalSinceNow) < SendAnimation.entranceMaxAge
+        guard isFreshInsert else { return false }
+        guard !reduceMotion else { return false }
+        if !isMine, replyTarget == nil, jumboEmojiSize(for: message.body) != nil { return false }
+        return true
     }
 
     // Entrance plays on three coordinated axes: opacity 0→1, scale
@@ -204,29 +228,6 @@ struct MessageRow: View {
         withAnimation(SendAnimation.entrance) {
             entranceSettled = true
         }
-    }
-
-    // MARK: - Transitions
-
-    /// Incoming bubbles "land" gently from just below — communicates
-    /// *this arrived*. Outgoing bubbles rise in from below the
-    /// composer edge (where the safe-area inset sits) so the bubble
-    /// appears to emerge from behind the composer, paired with the
-    /// viewport's snap-to-bottom. The scroll snap is intentionally
-    /// near-instant so this transition is the visible motion.
-    private var insertionTransition: AnyTransition {
-        guard !reduceMotion else { return .opacity }
-        // Outgoing rows: `.identity` — the per-row entrance state
-        // drives scale/opacity/slide via `shouldPlayEntrance`. Using a
-        // real `.transition` here requires animation context on the
-        // parent data mutation, which would re-trigger the LazyVStack
-        // scroll yank (Apple Forums #685461, #741406).
-        if isMine { return .identity }
-        return .offset(y: 6).combined(with: .opacity)
-    }
-
-    private var weirdInsertionTransition: AnyTransition {
-        reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity)
     }
 
     // MARK: - Subviews
@@ -1005,6 +1006,8 @@ extension MessageRow: @MainActor Equatable {
             && lhs.mentionResolutions == rhs.mentionResolutions
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.isLastInGroup == rhs.isLastInGroup
+            && lhs.isFreshInsert == rhs.isFreshInsert
+            && lhs.shouldPlayEntrance == rhs.shouldPlayEntrance
     }
 }
 

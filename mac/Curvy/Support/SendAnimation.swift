@@ -4,9 +4,11 @@ import SwiftUI
 /// Single source of truth for the send-bubble animation timings.
 /// Two motions ride together to feel like one:
 ///   - `entrance` — the bubble's coordinated emerge: opacity 0→1,
-///                  scale 0.86→1.0, slide 18pt→0. Anchored at
-///                  `.bottomTrailing` so the bubble grows *from* the
-///                  send button corner — iMessage's spatial-origin cue.
+///                  scale 0.86→1.0, slide 18pt→0. Anchor flips by
+///                  sender side — outgoing grow from `.bottomTrailing`
+///                  (the send button corner), inbound from
+///                  `.bottomLeading` — so each bubble emerges *from*
+///                  its own side of the row. iMessage's spatial cue.
 ///   - `scroll`   — viewport glide to put the new bubble at the
 ///                  visible bottom. Driven via AppKit's animator on
 ///                  the underlying `NSScrollView` (reached via

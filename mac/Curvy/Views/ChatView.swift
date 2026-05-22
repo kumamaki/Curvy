@@ -103,6 +103,14 @@ struct ChatView: View {
     // then ride together instead of the entrance playing ~100ms before
     // the viewport catches up.
     @State private var entranceTriggerID: PersistentIdentifier?
+    // Stamped the first time we cold-seed `cachedRows`. Every message
+    // whose `sentAt` is older than this was already in the room when
+    // we opened it — those rows should never play the entrance spring
+    // even if their `sentAt` is within the 2-second freshness window
+    // (common when a friend posts moments before we launch). Real
+    // inserts that land after seeding have `sentAt > coldSeedAt` and
+    // light up `isFreshInsert` in `messageRowView`.
+    @State private var coldSeedAt: Date?
     // Cached AppKit handle to the SwiftUI ScrollView's underlying
     // `NSScrollView`. Captured via `.introspect` in `messageList`.
     // Drives the follow-scroll via `NSAnimationContext` so we can
@@ -477,6 +485,11 @@ struct ChatView: View {
     /// closures and matched-geometry plumbing in one place.
     private func messageRowView(for row: RowItem) -> MessageRow {
         let targetID = String(row.message.id)
+        // Bubble was added AFTER cold-seed completed → it's a real
+        // insert and entrance is on the table. Anything older was in
+        // the snapshot we opened with, so even a friend's <2s-old
+        // message gets the no-animation treatment on cold start.
+        let isFreshInsert = coldSeedAt.map { row.message.sentAt > $0 } ?? false
         return MessageRow(
             message: row.message,
             isMine: row.isMine,
@@ -488,6 +501,7 @@ struct ChatView: View {
             reactionNamespace: reactionNamespace,
             isHighlighted: highlightedID == row.id,
             isLastInGroup: row.isLastInGroup,
+            isFreshInsert: isFreshInsert,
             shouldPlayEntrance: entranceTriggerID == row.id,
             onReply: { replyingTo = $0 },
             onCopy: { copy(row.message) },
@@ -812,6 +826,22 @@ struct ChatView: View {
 
         if !didSeed, !cachedRows.isEmpty {
             didSeed = true
+            coldSeedAt = Date()
+            // `.defaultScrollAnchor(.bottom, for: .initialOffset)` lands
+            // against the contentSize SwiftUI knows about at first layout
+            // — which under-measures when the tail row carries a sender
+            // label or image whose final height the LazyVStack hasn't
+            // resolved yet. The composer's `.safeAreaInset` then eats
+            // the remainder, leaving the latest bubble peeking out from
+            // behind the composer. Once the tail row has materialized
+            // (one frame), an explicit id-based scrollTo lands flush.
+            if let lastID = cachedRows.last?.id {
+                Task { @MainActor in
+                    await Self.sleepOneFrame()
+                    var t = Transaction(); t.disablesAnimations = true
+                    withTransaction(t) { proxy.scrollTo(lastID, anchor: .bottom) }
+                }
+            }
         }
 
         // Auto-follow inbound + own-send. Arm pendingFollowID and let
