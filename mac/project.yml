@@ -4,6 +4,9 @@ packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     from: 2.9.1
+  SwiftUIIntrospect:
+    url: https://github.com/siteline/swiftui-introspect
+    from: 26.0.1
 
 options:
   bundleIdPrefix: dev.kumamaki
@@ -30,6 +33,8 @@ targets:
     dependencies:
       - package: Sparkle
         product: Sparkle
+      - package: SwiftUIIntrospect
+        product: SwiftUIIntrospect
     info:
       path: Curvy/Resources/Info.plist
       properties:

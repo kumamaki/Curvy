@@ -1,4 +1,5 @@
 import AppKit
+import SwiftData
 import SwiftUI
 
 /// One message in the room — bubble plus optional sender label,
@@ -41,6 +42,17 @@ struct MessageRow: View {
     /// iMessage's grouping affordance where mid-group bubbles are
     /// fully round and anonymous.
     let isLastInGroup: Bool
+    /// Computed in the parent: true when this row is the freshly-
+    /// inserted bubble for the current follow-scroll. The row plays
+    /// its entrance on the `onChange` of this — synchronizes the
+    /// bubble spring with the viewport scroll so both motions land
+    /// together. We compute the id match in the parent (instead of
+    /// passing the trigger id and matching here) because SwiftUI
+    /// doesn't reliably re-evaluate a row's `onChange(of: PersistentIdentifier?)`
+    /// when the parent's @State changes — the propagation waits for
+    /// an unrelated rebuild ~800ms later. A `Bool` prop computed in
+    /// the parent's body sidesteps that.
+    let shouldPlayEntrance: Bool
     let onReply: (CachedMessage) -> Void
     let onCopy: () -> Void
     /// Fires when the user taps this row's inline reply chip. Parent
@@ -128,8 +140,30 @@ struct MessageRow: View {
             .onHover { hovering in
                 isHovered = hovering
             }
+            // Order matters: scale anchor first (anchor only meaningful
+            // while scale != 1), then opacity, then offset. Outgoing
+            // bubbles anchor at .bottomTrailing so the bubble grows
+            // *from* the send button corner — iMessage's spatial cue.
+            // Incoming candidates (none today) would mirror to .bottomLeading.
+            .scaleEffect(entranceScale, anchor: isMine ? .bottomTrailing : .bottomLeading)
+            .opacity(entranceOpacity)
             .offset(y: entranceOffsetY)
-            .onAppear { playEntranceIfFresh() }
+            .onAppear {
+                // Non-candidates settle instantly so they never render
+                // in the offset state. Candidates wait for the parent
+                // to flip `shouldPlayEntrance` true — that fires the
+                // onChange below in sync with the follow-scroll.
+                if !isEntranceCandidate {
+                    entranceSettled = true
+                } else if shouldPlayEntrance {
+                    playEntranceIfFresh()
+                }
+            }
+            .onChange(of: shouldPlayEntrance) { _, new in
+                if new, isEntranceCandidate {
+                    playEntranceIfFresh()
+                }
+            }
             .transition(insertionTransition)
         }
     }
@@ -141,14 +175,24 @@ struct MessageRow: View {
         isMine && !reduceMotion && abs(message.sentAt.timeIntervalSinceNow) < SendAnimation.entranceMaxAge
     }
 
+    // Entrance plays on three coordinated axes: opacity 0→1, scale
+    // 0.86→1.0, slide 18pt→0. All driven by the same spring in
+    // `playEntranceIfFresh`, so they arrive at rest in the same frame.
     // Short-circuit on `entranceSettled` first so once a row has
     // settled (every visible row after first appear), we skip the
     // `Date.timeIntervalSinceNow` computation that `isEntranceCandidate`
-    // performs. Otherwise each body re-eval would do a date diff
-    // per row — multiplied by 200 rows that's noticeable during scroll.
+    // performs — across 200 visible rows that adds up during scroll.
     private var entranceOffsetY: CGFloat {
         if entranceSettled { return 0 }
         return isEntranceCandidate ? SendAnimation.entranceOffset : 0
+    }
+    private var entranceScale: CGFloat {
+        if entranceSettled { return 1.0 }
+        return isEntranceCandidate ? SendAnimation.entranceScale : 1.0
+    }
+    private var entranceOpacity: Double {
+        if entranceSettled { return 1.0 }
+        return isEntranceCandidate ? SendAnimation.entranceOpacity : 1.0
     }
 
     private func playEntranceIfFresh() {
@@ -172,11 +216,11 @@ struct MessageRow: View {
     /// near-instant so this transition is the visible motion.
     private var insertionTransition: AnyTransition {
         guard !reduceMotion else { return .opacity }
-        // Outgoing rows: `.identity` — the per-row `onAppear` +
-        // `entranceSettled` state drives the scale/opacity entrance.
-        // Using a real `.transition` here would race with the per-row
-        // animation. Incoming rows still need their own transition
-        // since they don't get the onAppear-driven entrance.
+        // Outgoing rows: `.identity` — the per-row entrance state
+        // drives scale/opacity/slide via `shouldPlayEntrance`. Using a
+        // real `.transition` here requires animation context on the
+        // parent data mutation, which would re-trigger the LazyVStack
+        // scroll yank (Apple Forums #685461, #741406).
         if isMine { return .identity }
         return .offset(y: 6).combined(with: .opacity)
     }

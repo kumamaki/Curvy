@@ -1,6 +1,7 @@
 import AppKit
 import SwiftData
 import SwiftUI
+import SwiftUIIntrospect
 import UniformTypeIdentifiers
 
 /// The room. Top is the window's `.toolbar` (title + status subtitle
@@ -96,6 +97,22 @@ struct ChatView: View {
     // layout cache). Replaces a Task.sleep-based pacing primitive that
     // starved when the entrance spring kept the main actor busy.
     @State private var pendingFollowID: PersistentIdentifier?
+    // Set inside the follow callback at the moment we kick off
+    // `proxy.scrollTo`. Each `MessageRow` watches this and plays its
+    // entrance only when this matches its own id — entrance and scroll
+    // then ride together instead of the entrance playing ~100ms before
+    // the viewport catches up.
+    @State private var entranceTriggerID: PersistentIdentifier?
+    // Cached AppKit handle to the SwiftUI ScrollView's underlying
+    // `NSScrollView`. Captured via `.introspect` in `messageList`.
+    // Drives the follow-scroll via `NSAnimationContext` so we can
+    // control duration and curve — `proxy.scrollTo` + `withAnimation`
+    // ignores both on macOS 26 (Apple Forums #678165, open since
+    // iOS 14). Nil until first introspection fires; the
+    // `animateFollowScroll` helper falls back to `proxy.scrollTo`
+    // so the app still works if introspect regresses on a future
+    // macOS.
+    @State private var introspectedScrollView: NSScrollView?
 
     /// Shared namespace for the reaction "stick" animation. Picker
     /// emojis publish a matched-geometry source keyed by
@@ -471,6 +488,7 @@ struct ChatView: View {
             reactionNamespace: reactionNamespace,
             isHighlighted: highlightedID == row.id,
             isLastInGroup: row.isLastInGroup,
+            shouldPlayEntrance: entranceTriggerID == row.id,
             onReply: { replyingTo = $0 },
             onCopy: { copy(row.message) },
             onJumpToReplyParent: jumpToParent,
@@ -482,20 +500,27 @@ struct ChatView: View {
 
     private var messageList: some View {
         // Scroll architecture:
-        //   - `.defaultScrollAnchor(.bottom)` — initial cold-load lands
-        //     at the latest message.
+        //   - `.defaultScrollAnchor(.bottom, for: .initialOffset)` —
+        //     cold-load lands at the latest message, but the anchor
+        //     does NOT auto-snap on contentSize growth. The plain
+        //     `.defaultScrollAnchor(.bottom)` defaults to the full
+        //     option set `[.initialOffset, .sizeChanges, .alignment]`
+        //     — `.sizeChanges` eats most of the follow-scroll motion
+        //     budget by snapping the viewport instantly when content
+        //     grows, leaving our animator nothing to animate.
         //   - Auto-follow on tail insert: arm `pendingFollowID` in
-        //     `handleMessagesChange`, then fire `proxy.scrollTo(id, .bottom)`
+        //     `handleMessagesChange`, then drive the actual scroll
         //     from the secondary `.onScrollGeometryChange` watching
-        //     `contentSize.height`. That projection ticks the moment
-        //     LazyVStack puts the new tail row in its layout cache — no
-        //     time-based wait, immune to main-actor contention with the
-        //     entrance spring. (Earlier iterations used `Task.yield`,
-        //     then `Task.sleep(16ms)`; both starved behind the entrance
-        //     spring's transaction and produced visible scroll lag.
-        //     Inverted ScrollView was also proposed — see Curvy-0z4
-        //     and in-house-swift's `lists-and-scroll.md` "Inverted
-        //     ScrollView" entry for why it doesn't fit macOS chrome.)
+        //     `contentSize.height`. Inside that action we hop via
+        //     `Task` to escape the projection's transaction (otherwise
+        //     animation context is dropped), then call
+        //     `animateFollowScroll` — which reaches into the
+        //     `NSScrollView` (cached via swiftui-introspect) and
+        //     drives `contentView.animator().setBoundsOrigin(target)`
+        //     inside `NSAnimationContext.runAnimationGroup`. AppKit's
+        //     animator honors our duration + timing function;
+        //     SwiftUI's `proxy.scrollTo` + `withAnimation(...)` does
+        //     not (Apple Forums #678165, open since iOS 14).
         //   - The row mutation itself is NOT wrapped in `withAnimation` —
         //     doing so lets SwiftUI commit an intermediate scroll offset
         //     against LazyVStack's over-estimated transient content size,
@@ -526,8 +551,25 @@ struct ChatView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
         }
-        .defaultScrollAnchor(.bottom)
+        // `.defaultScrollAnchor(_:for:)` takes a Set of options; the
+        // plain `.defaultScrollAnchor(.bottom)` enables `.initialOffset
+        // ∪ .sizeChanges ∪ .alignment`. The `.sizeChanges` option is
+        // what auto-snaps the viewport on contentSize growth, eating
+        // most of our follow-scroll motion budget. Restrict to just
+        // `.initialOffset` so cold-load lands at bottom but subsequent
+        // sends leave the viewport alone (our animator drives it).
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
         .softScrollEdges()
+        // Cache the underlying NSScrollView so `animateFollowScroll`
+        // can drive it via AppKit's animator proxy. The closure fires
+        // multiple times during the view lifecycle; cache once via
+        // identity comparison. See `introspectedScrollView`.
+        .introspect(.scrollView, on: .macOS(.v15, .v26)) { nsScrollView in
+            if introspectedScrollView !== nsScrollView {
+                introspectedScrollView = nsScrollView
+                AppLog.ui.pub("[introspect] cached NSScrollView")
+            }
+        }
         .onChange(of: externalScroll) { _, req in
             guard let req else { return }
             externalScroll = nil
@@ -565,12 +607,16 @@ struct ChatView: View {
         // gate ensures we only react to deltas we caused.
         .onScrollGeometryChange(for: CGFloat.self) { geom in
             geom.contentSize.height
-        } action: { old, new in
-            guard let id = pendingFollowID, new > old else { return }
+        } action: { oldHeight, newHeight in
+            guard let id = pendingFollowID, newHeight > oldHeight else { return }
             pendingFollowID = nil
-            AppLog.ui.pub("[follow] proxy.scrollTo → \(id)")
-            withAnimation(SendAnimation.scroll) {
-                proxy.scrollTo(id, anchor: .bottom)
+            // Hop out of the projection action — calling AppKit's
+            // animator (or the SwiftUI proxy fallback) directly inside
+            // an `onScrollGeometryChange` action runs inside its
+            // transaction and the animation curve is dropped.
+            Task { @MainActor in
+                entranceTriggerID = id
+                animateFollowScroll(toRowID: id, newContentHeight: newHeight, proxy: proxy)
             }
         }
         .onScrollPhaseChange { old, new in
@@ -649,6 +695,59 @@ struct ChatView: View {
             }
             .padding(.bottom, 12)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    /// Animates the viewport to put `id`'s bottom at the visible
+    /// bottom, using AppKit's animator proxy so we can control the
+    /// scroll duration and timing function. SwiftUI's
+    /// `proxy.scrollTo` + `withAnimation` ignores both on macOS 26
+    /// (Apple Forums #678165), which we proved empirically by
+    /// running the same call at 0.36s and 2.0s with identical visible
+    /// motion. AppKit's `NSAnimationContext` *does* honor duration.
+    ///
+    /// Fallback: if `introspectedScrollView` is nil (introspect
+    /// hasn't fired yet, or regressed on a future macOS), defers to
+    /// the SwiftUI proxy path. Behavior degrades gracefully to the
+    /// platform's ~200ms internal curve instead of failing.
+    @MainActor
+    private func animateFollowScroll(
+        toRowID id: PersistentIdentifier,
+        newContentHeight: CGFloat,
+        proxy: ScrollViewProxy
+    ) {
+        guard let scrollView = introspectedScrollView else {
+            AppLog.ui.pub("[follow] fallback proxy.scrollTo → \(id)")
+            withAnimation(.smooth(duration: SendAnimation.scrollDuration)) {
+                proxy.scrollTo(id, anchor: .bottom)
+            }
+            return
+        }
+
+        // Target is the settled bottom of the new content, accounting
+        // for the composer's safeArea inset (`contentInsets.bottom`)
+        // — without that, the bubble's layout-bottom lands at the
+        // clip view's literal bottom, which is behind the composer
+        // overlay.
+        //
+        // We use `newContentHeight` from the geometry callback rather
+        // than reading `documentView.bounds.height` here — verified
+        // empirically that the AppKit live value lags by one runloop
+        // iteration immediately after introspect cache (off by ~59pt
+        // on the first send), while the SwiftUI-reported height is
+        // the settled post-layout value.
+        let clipHeight = scrollView.contentView.bounds.height
+        let bottomInset = scrollView.contentInsets.bottom
+        let newBottomY = max(0, newContentHeight - clipHeight + bottomInset)
+
+        AppLog.ui.pub("[follow] animate → \(id) newBottom=\(Int(newBottomY))")
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = SendAnimation.scrollDuration
+            ctx.timingFunction = SendAnimation.scrollTimingFunction
+            scrollView.contentView.animator().setBoundsOrigin(
+                NSPoint(x: 0, y: newBottomY)
+            )
         }
     }
 
